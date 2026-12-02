@@ -1,0 +1,31 @@
+# Pick / place / home
+
+Hardware-independent asynchronous tasks. Supply a unique request_id; reuse it only for identical retransmission. Executor automatically waits for terminal completion of pick/place/home; acceptance alone is never arrival or successful holding.
+
+Read automatic_actions from destinations when deployment defaults are unknown. With completion_mode=configured (the optional parameter's default), pick applies configured auto_place/default_place_destination and auto_home inside ONE operation. Do not append place/home steps that have already been handled automatically. A plain request to pick uses these deployment defaults.
+
+Explicit user restrictions override the defaults: for "only pick and hold, no placing or return", call pick with completion_mode=manual. For a different explicit destination or a custom sequence, use ONE RTDL sequence with pick(completion_mode=manual) then place at that destination. place with configured mode may automatically home; use manual if the user requests no return or if an explicit home step follows. For carrying home without release, sequence pick(manual) then home. Resolve destinations before starting; do not manually poll or browse files between actions. Any failure/cancellation/unknown outcome stops the remaining steps.
+
+- pick(object_description, request_id, profile_id, completion_mode="configured"): observe/detect/plan, execute configured path/tool actions, verify and retreat; then apply optional automatic placement/home. manual suppresses both automatic actions.
+- place(destination, pose_json, request_id, profile_id, completion_mode="configured"): exactly one destination or explicit SI pose; requires confirmed holding. Optionally auto_home after release; manual suppresses it. Named locations carry release rules; visual destinations require an explicit configured height policy.
+- home(request_id, pose_name): move to a configured named pose, no implicit tool action. Holding an object requires profile.allow_home_with_object=true and a tracked successful pick, stationary end-effector feedback and a fresh hold confirmation. HOME_WITH_OBJECT_DISABLED specifically means configuration forbids carrying home; it does not mean the tool was measured moving.
+- destinations(): read configured destination names, aliases, release rules and automatic_actions without motion. Use a listed name or alias directly as place.destination.
+- status(run_id), cancel(run_id): diagnostic/manual access, also accepting legacy operation_id. Omit both for the latest operation; conflicting IDs are rejected. Executor handles ordinary polling and plan cancellation automatically.
+
+The initial response exposes run_id (equal to operation_id) at the top level. Each action registers `<action>/status` and `<action>/cancel`. Top-level state uses Executor's enum: QUEUED maps to PENDING, CANCELING to RUNNING, and OUTCOME_UNKNOWN to FAILED with explicit detail. The unchanged result_json preserves the exact task state/history/result, including OUTCOME_UNKNOWN. Unknown IDs fail closed. A rejected initial request is an MCP error, never a successful acceptance of the previous operation.
+
+Stop a sequence on FAILED, CANCELED or OUTCOME_UNKNOWN. Before a separate place, manual pick must report result.holding=CONFIRMED. A pick that automatically placed reports holding=RELEASED, released=true and auto_place_completed=true; never issue another place for it. auto_home_completed and final_pose describe the actual final state. completed_steps on the operation preserves pick/place/home results even if a later step fails; inspect it to report partial completion and do not automatically retry or release. One request_id/run_id covers the entire configured workflow, including cancellation.
+
+release_evidence is persisted immediately after measured release, before optional placement retreat. If retreat fails, the place step may be incomplete while release_evidence.released=true still proves release; do not repeat placement or pick based only on the overall failure.
+
+auto_place and auto_home default false in the shared package. Enabling auto_place requires default_place_destination to resolve to a configured workcell location; automatic placement never guesses a location. If only auto_home is enabled, the selected grasp profile must allow_home_with_object=true; otherwise pick fails before enabling/gripping. auto_home after a successful release does not require carrying permission. All readiness, measured holding, stationary tool, path and stop checks remain in force.
+
+Profiles select planar/RGB-D localization, geometric or fixed-pose planning, arbitrary configured approach/retreat segments, gripper or hand postures, feedback and optional vision verification, and bounded recovery. Hardware capabilities and model checks must satisfy the selected profile. Use only installed profiles and configured destination names; do not invent coordinates, depths, frame transforms, hand axes, force measurements or collision guarantees.
+
+A new user-authorized physical task needs a new UUID request_id. Reuse a request_id only for retransmission of the identical original request. replayed=true and HISTORICAL_RESULT mean no new task or motion occurred; report the original result as historical. Never bypass idempotency or automatically retry a failed physical action.
+
+## Optional automatic arm enabling
+
+`auto_enable_arm` defaults to false. When true, pick uses fresh inspection: an already enabled/ready/stationary/fault-free arm skips both the preparation RPC and the enable primitive. A disabled arm may be enabled once through arm_manipulation.ensure_ready, only when stationary and fault-free. This happens before observation/motion, outside the recovery loop. Do not ask for a separate enable confirmation when the deployment has opted into this policy. Do not clear alarms, power on, leave drag mode, switch controller modes, or retry enabling automatically. Mid-task disable still terminates the task.
+
+`arm_enable_timeout_s` defaults to 10 s (0.1..60). `ENABLE` history and arm_enable_attempted report this phase. Unknown acknowledgement/feedback yields OUTCOME_UNKNOWN; cancellation does not automatically disable an arm. Each genuinely new user request needs a new request_id.

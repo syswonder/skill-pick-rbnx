@@ -1,0 +1,201 @@
+"""Package-local lifecycle entry; no sibling workspace imports."""
+
+import importlib
+import asyncio
+import ipaddress
+import json
+import os
+from pathlib import Path
+from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
+from robonix_api import Err, Ok, Skill
+from .async_protocol import operation_fields, operation_key
+from .tasks import PickTasks
+from .wire import AtlasClient, respond
+
+provider = Skill(
+    id="pick",
+    namespace="robonix/skill/pick",
+    pkg_root=Path(__file__).resolve().parents[1],
+)
+component = None
+client = None
+
+# One MCP status/cancel tool serves all contract aliases. The public low-level
+# app API permits optional run_id AND legacy operation_id; the core's generated
+# message shim currently makes every input field mandatory.
+bind_host = os.environ.get("ROBONIX_PROVIDER_BIND_HOST", "0.0.0.0")
+app = FastMCP("pick", transport_security=TransportSecuritySettings(
+    enable_dns_rebinding_protection=ipaddress.ip_address(bind_host).is_loopback,
+    allowed_hosts=["127.0.0.1:*", "localhost:*", "[::1]:*"],
+))
+provider.use_mcp_app(app)
+
+OPERATION_SCHEMA = {
+    "type": "object",
+    "properties": {"run_id": {"type": "string"}, "operation_id": {"type": "string"}},
+    "additionalProperties": False,
+}
+
+
+def declare_async_contracts():
+    types = importlib.import_module("pick_pilot_mcp")
+    for action, message in (("pick", "Pick"), ("place", "Place")):
+        schema = getattr(types, message + "_Request").json_schema()
+        schema["required"] = [name for name in schema.get("required", []) if name != "completion_mode"]
+        provider.declare_mcp(
+            "robonix/skill/pick/" + action, provider.mcp_endpoint,
+            input_schema_json=json.dumps(schema), description=TOOLS[action][1],
+        )
+    for action in ("", "pick/", "place/", "home/"):
+        for method in ("status", "cancel"):
+            provider.declare_mcp(
+                "robonix/skill/pick/" + action + method,
+                provider.mcp_endpoint,
+                input_schema_json=json.dumps(OPERATION_SCHEMA),
+                description=f"Executor async {method}; run_id selects the exact operation. Legacy operation_id is also accepted.",
+            )
+
+
+@provider.on_init
+def initialize(config):
+    global component, client
+    try:
+        bindings = {
+            group: config[key]
+            for group, key in {
+                "detector": "object_detect_for_arm_provider_id",
+                "planner": "grasp_planning_provider_id",
+                "motion": "arm_manipulation_provider_id",
+                "gripper": "end_effector_provider_id",
+                "hand": "end_effector_provider_id",
+            }.items()
+        }
+        client = AtlasClient(provider, bindings)
+        component = PickTasks(config, client)
+        declare_async_contracts()
+        return Ok()
+    except Exception as error:
+        return Err(str(error))
+
+
+@provider.on_activate
+def activate():
+    return Ok() if component is not None else Err("Provider must be initialized")
+
+
+@provider.on_shutdown
+@provider.on_deactivate
+def shutdown():
+    if component is not None:
+        component.shutdown()
+    if client is not None:
+        client.close()
+    return Ok()
+
+
+def invoke_skill(component, tool, request):
+    if tool == "destinations":
+        return component.destinations()
+    values = request.to_dict()
+    request_id = values.pop("request_id").strip()
+    if not request_id:
+        raise ValueError("request_id is required for pick, place and home")
+    if tool == "pick" and not 1 <= len(request.object_description.strip()) <= 200:
+        raise ValueError("object_description must have 1 to 200 characters")
+    if tool == "place" and bool(request.destination) == bool(request.pose_json):
+        raise ValueError("Provide exactly one destination name or pose_json")
+    return component.submit(tool, request_id, values)
+
+
+def dispatch(tool, request):
+    if component is None:
+        raise RuntimeError("Provider must be initialized")
+    return invoke_skill(component, tool, request)
+
+
+TOOLS = {
+    "pick": (
+        "Pick",
+        "Pick and verify holding. Optional completion_mode defaults to configured: apply deployment auto_place/default_place_destination/auto_home inside this SAME task, without extra Pilot calls. Read destinations for current defaults if unknown. Do not append redundant place/home after automatic completion. If the user specifies another destination, only holding, or a custom sequence, use completion_mode=manual to suppress BOTH automatic actions, then explicitly sequence any requested place/home. Executor waits through the complete task. After auto placement result.holding=RELEASED, not CONFIRMED; inspect completed_steps for partial results on failure. Use a fresh UUID request_id and blank profile_id for default.",
+    ),
+    "place": (
+        "Place",
+        "Place a confirmed held object. Optional completion_mode defaults to configured: auto_home runs inside this task when configured. Use manual to suppress automatic home when an explicit sequence has its own home or the user requests no return. For an explicit different destination, preceding pick must also use completion_mode=manual so it does not place at the default first. Resolve names via destinations; exactly one destination or SI pose_json, unused field empty. Executor waits to full completion; do not add redundant home. Use a fresh UUID request_id and blank profile_id for default.",
+    ),
+    "home": (
+        "Home",
+        "Move to the taught initial pose. Carrying an object requires allow_home_with_object=true, a tracked pick and fresh holding feedback; the end effector must be stationary. Executor automatically waits for terminal status. Use a unique request_id and pose_name home or blank. No automatic gripper action.",
+    ),
+    "destinations": (
+        "Destinations",
+        "Read configured destination names, aliases, release rules and automatic_actions (auto_place/default_place_destination/auto_home) without movement. Resolve requested overrides BEFORE a task; do not browse deployment files while holding.",
+    ),
+}
+
+
+def register(tool, message, description):
+    types = importlib.import_module("pick_pilot_mcp")
+    response_type = getattr(types, message + "_Response")
+
+    async def handler(request):
+        return await execute_action(tool, request, response_type)
+
+    handler.__name__ = tool
+    handler.__annotations__ = {
+        "request": getattr(types, message + "_Request"),
+        "return": response_type,
+    }
+    provider.mcp("robonix/skill/pick" + "/" + tool, description=description)(handler)
+
+
+async def execute_action(tool, request, response_type):
+    if tool == "destinations":
+        return await respond(response_type, dispatch, tool, request)
+    # Rejected initial calls must not poll a previous run.
+    operation = await asyncio.to_thread(dispatch, tool, request)
+    if not operation.get("operation_id"):
+        raise RuntimeError("ASYNC_PROTOCOL_ERROR: accepted operation has no run_id")
+    return response_type(**operation_fields(operation))
+
+
+for name in ("home", "destinations"):
+    message, description = TOOLS[name]
+    register(name, message, description)
+
+
+@app.tool(description=TOOLS["pick"][1])
+async def pick(object_description: str, request_id: str, profile_id: str,
+               completion_mode: str = "configured") -> dict:
+    types = importlib.import_module("pick_pilot_mcp")
+    request = types.Pick_Request(object_description=object_description, request_id=request_id,
+                                 profile_id=profile_id, completion_mode=completion_mode)
+    return (await execute_action("pick", request, types.Pick_Response)).to_dict()
+
+
+@app.tool(description=TOOLS["place"][1])
+async def place(destination: str, request_id: str, profile_id: str, pose_json: str,
+                completion_mode: str = "configured") -> dict:
+    types = importlib.import_module("pick_pilot_mcp")
+    request = types.Place_Request(destination=destination, request_id=request_id, profile_id=profile_id,
+                                  pose_json=pose_json, completion_mode=completion_mode)
+    return (await execute_action("place", request, types.Place_Response)).to_dict()
+
+
+@app.tool(description="Read a task for diagnostics using run_id or legacy operation_id; omit both for latest. Executor polls automatically during ordinary task sequences.")
+async def status(run_id: str = "", operation_id: str = "") -> dict:
+    if component is None:
+        raise RuntimeError("Provider must be initialized")
+    operation = await asyncio.to_thread(component.status, operation_key(run_id, operation_id))
+    return operation_fields(operation)
+
+
+@app.tool(description="Request task cancellation by run_id or legacy operation_id. Cancellation is confirmed by terminal status; already-issued jaw actions may finish.")
+async def cancel(run_id: str = "", operation_id: str = "") -> dict:
+    if component is None:
+        raise RuntimeError("Provider must be initialized")
+    operation = await asyncio.to_thread(component.cancel, operation_key(run_id, operation_id))
+    return operation_fields(operation)
+
+if __name__ == "__main__":
+    provider.run()

@@ -1,0 +1,21 @@
+config:
+  object_detect_for_arm_provider_id: object_detect_for_arm
+  grasp_planning_provider_id: grasp_planning
+  arm_manipulation_provider_id: arm_manipulation
+  end_effector_kind: gripper
+  end_effector_provider_id: tool
+  workcell_path: config/manipulation/workcell.yaml
+  profiles_path: config/manipulation/grasp_profiles.yaml
+  default_profile_id: tabletop
+  task_state_path: rbnx-boot/pick/operations.json
+  gripper_feedback_transport: snapshot
+  hand_feedback_transport: ros2
+  tool_feedback_max_age_s: 2.0
+  auto_enable_arm: false
+  arm_enable_timeout_s: 10.0
+  auto_place: false
+  default_place_destination: ''
+  auto_home: false
+
+  # Optional aliases to canonical workcell destination names.
+  destination_aliases: {}
