@@ -115,6 +115,19 @@ def shutdown():
     return Ok()
 
 
+def _meaningful_pose_json(value):
+    text = (value or "").strip()
+    if not text:
+        return ""
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return text
+    if parsed is None or parsed == {} or parsed == []:
+        return ""
+    return text
+
+
 def invoke_skill(component, tool, request):
     if tool == "destinations":
         return component.destinations()
@@ -124,8 +137,15 @@ def invoke_skill(component, tool, request):
         raise ValueError("request_id is required for pick, place and home")
     if tool == "pick" and not 1 <= len(request.object_description.strip()) <= 200:
         raise ValueError("object_description must have 1 to 200 characters")
-    if tool == "place" and bool(request.destination) == bool(request.pose_json):
-        raise ValueError("Provide exactly one destination name or pose_json")
+    if tool == "place":
+        values["destination"] = (values.get("destination") or "").strip()
+        values["pose_json"] = _meaningful_pose_json(values.get("pose_json"))
+        if bool(values["destination"]) == bool(values["pose_json"]):
+            raise ValueError(
+                "Provide exactly one of destination or pose_json "
+                f"(destination={values['destination']!r}, "
+                f"pose_json={values['pose_json']!r})"
+            )
     return component.submit(tool, request_id, values)
 
 
