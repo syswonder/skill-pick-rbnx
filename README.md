@@ -50,9 +50,17 @@ LICENSE                     MIT
 
 ## 连续抓取与放置
 
-公共包默认关闭自动后续动作；Pilot 对“抓苹果放到盒子里”一次规划 `sequence(pick, place)`，Executor 自动等待并顺序执行。部署也可以显式开启下述自动放置/回位策略，此时一次 pick 就完成配置的后续动作。业务 RTDL 不插入 status 轮询或等待下一轮模型推理。失败、取消及结果未知均阻断后续步骤；不新增堆叠、分拣等专用业务接口。
+普通“抓取某物”始终省略 `completion_mode`，使用 `configured` 执行部署策略；未提放置或归位不代表只持物。公共包默认关闭自动后续动作，部署可显式开启；实际行为从 `destinations.automatic_actions` 读取，不能用共享包的初始值代替部署值。开启后，一次 pick 就完成配置的后续动作，任务成功标准应包含这些动作。
+
+用户明确指定与默认不同的放置地点时，Pilot 一次规划 `sequence(pick(manual), place(指定地点))`；指定地点与部署默认一致（包括其别名）且后续要求一致时，仍用一次 configured pick。只有明确要求只持物、禁用后续动作或自定义流程时使用 manual，不要为了拆分流程自行发明用户限制。Executor 自动等待，业务 RTDL 不插入 status 轮询或等待下一轮模型推理。失败、取消及结果未知均阻断后续步骤。
 
 `destinations` 提供工位里的规范名称、别名与释放规则。先查询再规划，或直接使用已知名称；不需要夹住物体后再读取部署文件。部署可以在 skill.config 中设置 `destination_aliases: {白色盒子: 白盒子}`，别名只能指向实际配置地点，坐标和释放高度仍在工位地点配置中。
+
+它还提供 `invocation_policy`：`recommended_pick_options` 给出推荐可选参数，`configured_pick_steps` / `configured_place_steps` 按当前开关列出流程步骤（只是策略，不是完成证据），`manual_requires_explicit_user_override` 明确 manual 需要用户覆盖默认行为的意图。工具摘要和参数说明都包含同一规则，避免只在长文档末尾解释。
+
+`pick` / `place` 的 `profile_id` 可省略，默认空字符串。`pick` 使用部署的 `default_profile_id`；`place` 优先沿用当前持物的抓取 profile，没有记录时使用部署默认配置。`destinations` 同时返回 `default_profile_id` 和 `available_profile_ids`，模型不需要猜名称或读取配置文件。兼容传入 `"default"`：不存在同名真实 profile 时解析为部署默认配置；如果真实配置了名为 `default` 的 profile，则优先使用该配置。其他未知名称仍报错，并列出可用名称；不会自动切换策略执行。
+
+例如普通抓取只需传 `{"object_description":"土豆","request_id":"<新的 UUID>"}`。需要指定其他策略时，先从 `destinations` 查询可用 ID，再显式传 `profile_id`。解析后的真实 ID 会传给下层规划服务，服务无需实现默认名称别名。
 
 异步响应顶层新增 `run_id/state/detail`；保留 `ok/message/result_json` 和内部 `operation_id`。status/cancel 同时兼容新 `run_id` 和旧 `operation_id`，省略两者取最近操作。子契约共用相同 MCP 工具和 run_id 路由，避免同名工具重复注册。OUTCOME_UNKNOWN 在 Executor 层映射为 FAILED，原始未知状态保留在 result_json 中。初始请求拒绝会返回 MCP 错误，防止误查询旧任务。
 
@@ -83,3 +91,20 @@ pick/place 新增可选 completion_mode（省略或 configured 使用上述策�
 依赖是可选的：开启此选项且设备未使能时，需要运动服务实现 ensure_ready；它绑定的 arm 原语需声明 ensure_enabled=true 并提供 `robonix/primitive/arm/ensure_enabled`。当前这是本项目的可选扩展，不是核心现有 arm 契约。关闭选项或设备已使能时，无需该扩展；换机械臂只需适配原语和配置，技能没有型号判断或 SDK 依赖。
 
 取消使能阶段后不会继续抓取，也不会自动失能；已送出的使能可能完成。无法确认结果时报告 OUTCOME_UNKNOWN，先检查实物与反馈。相同 request_id 不会重新使能或执行。
+
+## main 分支：命名位回位与服务配套升级
+
+本次改动位于 main，旧 v0.2.0 标签保持不变。部署必须同时更新 skill-pick 和 service-arm-manipulation；如果运动服务未声明 `named_motion_constraints_supported: true`，技能在命名位移动前明确拒绝，避免旧服务静默忽略净空要求。
+
+观察位、手动 home 和自动 home 共用运动服务的 `move_to_named`。技能传入由 profile 确定的净空高度、净空速度、朝下要求与 minimum_motion_check；不再自行拿命名位 TCP 终点求解，也不按 TCP 接近就跳过关节构型回位。
+
+服务将正常笛卡尔抬升和关节回位作为同一操作执行：抬升点仍需可达，包含 joints_rad 的命名终点按关节目标检查/执行/确认，不因该终点逆解失败被阻断。原有 `home: ready` / `observe: ready` 且示教文件含关节角的配置可直接使用；独立条目可按运动服务文档设置 motion_mode。
+
+配置 auto_place+auto_home 后仍在同一 pick 操作内部完成放置与回位；手动 home 使用相同规则。子运动 status 的 phase 记录为技能状态中的 motion_phase，便于区分 CLEARANCE 与 NAMED_JOINTS。取消、停止、持物和故障检查保留；不可达的抬升不会自动改走未知关节路径。
+
+原生控制器仍只报告 endpoint_only；完整模型后端才报告 sampled_collision。不能通过放宽检查等级把未建模的工具/工位当成已验证避障。
+
+```bash
+PYTHONPATH="$PWD:$PWD/rbnx-build/codegen/proto_gen:$PWD/rbnx-build/codegen/robonix_mcp_types" \
+  rbnx-build/venv/bin/python -m unittest discover -s tests -v
+```

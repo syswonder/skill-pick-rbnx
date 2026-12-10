@@ -246,9 +246,18 @@ class Profiles:
         self.get("")
 
     def get(self, profile_id):
-        key = profile_id or self.default
+        key = profile_id.strip()
+        # Accept the common model-supplied alias without shadowing a real
+        # profile named "default". Always return the concrete deployment ID
+        # so downstream planning services do not need to understand aliases.
+        if not key or (key == "default" and key not in self.profiles):
+            key = self.default
         if key not in self.profiles:
-            raise ValueError(f"Unknown grasp profile: {key}")
+            available = ", ".join(sorted(self.profiles))
+            raise ValueError(
+                f"Unknown grasp profile: {key!r}. Available profiles: {available}. "
+                f"Deployment default: {self.default!r}; omit profile_id or use an empty string."
+            )
         profile = normalize_profile(self.profiles[key])
         workcell = self.workcell.calibrated(profile)
         if profile["jaw_alignment_confirmed"] is not True:

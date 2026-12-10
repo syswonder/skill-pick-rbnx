@@ -120,6 +120,16 @@ class PickTasks:
         """Expose deployment-owned names before a composed plan starts."""
         return {
             "frame_id": self.base_workcell.frame,
+            "default_profile_id": self.profiles.default,
+            "available_profile_ids": sorted(self.profiles.profiles),
+            "invocation_policy": {
+                "recommended_pick_options": {"completion_mode": "configured", "profile_id": ""},
+                "manual_requires_explicit_user_override": True,
+                "configured_pick_steps": ["pick"]
+                + (["place"] if self.auto_place else [])
+                + (["home"] if self.auto_home else []),
+                "configured_place_steps": ["place"] + (["home"] if self.auto_home else []),
+            },
             "automatic_actions": {
                 "auto_place": self.auto_place,
                 "default_place_destination": self.default_place_destination,
@@ -314,7 +324,7 @@ class PickTasks:
         raise OutcomeUnknown("STOP_UNCONFIRMED: verify the physical arm")
 
     def _move(
-        self, op, stage, target, speed, *, path_type="linear", name="", holding=False
+        self, op, stage, target, speed, *, path_type="linear", name="", holding=False, named_constraints=None
     ):
         self._stage(op, stage)
         if holding:
@@ -329,6 +339,8 @@ class PickTasks:
                 "path": path_type,
             }
         )
+        if name and named_constraints:
+            payload.update(named_constraints)
         with self.lock:
             self._check_cancel(op)
             # The task remains cancelable while the driver acknowledges the command.
@@ -341,6 +353,8 @@ class PickTasks:
             while time.monotonic() < deadline:
                 self._check_cancel(op)
                 result = self.client.exchange("motion", "status", {"operation_id": key})
+                if "phase" in result:
+                    self._update(op, motion_phase=result["phase"])
                 if result["state"] == "SUCCEEDED":
                     self._check_cancel(op)
                     return result["pose"]
@@ -408,36 +422,21 @@ class PickTasks:
         raise ValueError(f"{code}: feedback did not confirm {stage}")
 
     def _go_named(self, op, stage, current, name, profile):
-        target = self.workcell.named_pose(name)
-        if near(current, target, self.workcell.distance, self.workcell.angle):
-            return current
-        hover = self.profiles.hover_z(profile)
-        if (
-            profile["approach"]["mode"] != "direction"
-            and current["position_m"][2] < hover - self.workcell.distance
-        ):
-            if profile["require_downward_tool"] and not downward(
-                current, profile["vertical_tolerance_deg"]
-            ):
-                raise ValueError(
-                    "DEVICE_NOT_READY: low TCP is tilted; clear the workcell before continuing"
-                )
-            raised = pose_at(current, z=hover)
-            self._check_poses(raised, target)
-            self._move(
-                op,
-                "CLEARANCE",
-                raised,
-                profile["vertical_speed_scale"],
-                holding=bool(self.carrying),
-            )
+        # Geometry/target semantics and the complete named route belong to motion.
+        info = self.client.call("motion", "inspect")
+        if info.get("named_motion_constraints_supported") is not True:
+            raise ValueError("MISSING_CAPABILITY: update arm_manipulation for joint-aware named motion and clearance constraints")
+        constraints = {"minimum_motion_check": profile["minimum_motion_check"]}
+        if profile["approach"]["mode"] != "direction":
+            constraints["clearance"] = {
+                "height_m": self.profiles.hover_z(profile),
+                "speed_scale": profile["vertical_speed_scale"],
+                "require_downward_tool": profile["require_downward_tool"],
+                "vertical_tolerance_deg": profile["vertical_tolerance_deg"],
+            }
         return self._move(
-            op,
-            stage,
-            target,
-            profile["speed_scale"],
-            name=name,
-            holding=bool(self.carrying),
+            op, stage, None, profile["speed_scale"], name=name,
+            holding=bool(self.carrying), named_constraints=constraints,
         )
 
     @staticmethod
@@ -682,7 +681,7 @@ class PickTasks:
         self._update(op, phase="PLACE")
         if op["kind"] == "place":
             self._update(op, automatic_actions={"auto_place": False, "auto_home": mode == "configured" and self.auto_home})
-        placed = self._place_only(op, destination, profile_id, pose_json)
+        placed = self._place_only(op, destination, key, pose_json)
         self._completed_step(op, "place", placed)
         result = {**placed, "completion_mode": mode, "auto_home_completed": False}
         if mode == "configured" and self.auto_home:
