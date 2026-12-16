@@ -1,7 +1,6 @@
 string object_description
 string request_id
 string profile_id
-string completion_mode
 ---
 bool ok
 string message

@@ -1,7 +1,7 @@
 manifestVersion: 1
 package:
   name: robonix.skill.pick
-  version: 0.2.0
+  version: 0.3.0
   description: Hardware-independent pick, place and home orchestration.
   tags:
   - skill
@@ -49,11 +49,14 @@ capabilities:
   path: capabilities/destinations.pick.v1.toml
   transport: mcp
 depends:
-- name: robonix/service/perception/object_detect_for_arm/detect
-- name: robonix/service/grasp_planning/plan
-- name: robonix/service/arm_manipulation/inspect
-- name: robonix/service/arm_manipulation/plan_motion
-- name: robonix/service/arm_manipulation/move_to_pose
-- name: robonix/service/arm_manipulation/move_to_named
-- name: robonix/service/arm_manipulation/status
-- name: robonix/service/arm_manipulation/stop
+- name: robonix/service/perception/grasp_pose/plan_place
+- name: robonix/service/manipulation/ensure_ready
+- name: robonix/service/perception/object_detect/detect_object
+- name: robonix/service/perception/grasp_pose/grasp_request
+- name: robonix/service/manipulation/inspect
+- name: robonix/service/manipulation/plan_motion
+- name: robonix/service/manipulation/move_to_pose
+- name: robonix/service/manipulation/move_to_named
+- name: robonix/service/manipulation/status
+- name: robonix/service/manipulation/cancel
+- name: robonix/service/manipulation/stop

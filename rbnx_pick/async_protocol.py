@@ -21,6 +21,8 @@ def operation_fields(operation):
         detail = original if state != original else operation.get("stage", original)
     if original == "OUTCOME_UNKNOWN" and not detail.startswith("OUTCOME_UNKNOWN"):
         detail = "OUTCOME_UNKNOWN: " + detail
+    if operation.get("replayed"):
+        detail = "HISTORICAL_RESULT: existing operation, no new action started. " + detail
     return {
         "ok": True,
         "message": "",

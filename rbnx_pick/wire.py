@@ -1,4 +1,4 @@
-"""Atlas RPC binding used by the trial. Contract IDs are fixed; instance IDs are configured."""
+"""Atlas RPC binding for manipulation. Contract IDs are fixed; instance IDs are configured."""
 
 from __future__ import annotations
 
@@ -16,14 +16,11 @@ import yaml
 
 
 PREFIX = {
-    "arm": "robonix/primitive/arm",
     "gripper": "robonix/primitive/gripper",
     "hand": "robonix/primitive/hand",
-    "description": "robonix/primitive/robot_description",
-    "camera": "robonix/primitive/camera",
-    "detector": "robonix/service/perception/object_detect_for_arm",
-    "planner": "robonix/service/grasp_planning",
-    "motion": "robonix/service/arm_manipulation",
+    "detector": "robonix/service/perception/object_detect",
+    "planner": "robonix/service/perception/grasp_pose",
+    "motion": "robonix/service/manipulation",
 }
 
 
@@ -89,6 +86,29 @@ class AtlasClient:
         if cache["message"] is None or time.monotonic() - cache["stamp"] > 2:
             raise ValueError("STALE_FEEDBACK: standard device topic is stale")
         return cache["message"]
+
+    def gripper_state(self):
+        import grpc
+        from google.protobuf.json_format import MessageToDict
+        from gripper_pb2 import GetGripperState_Request, GetGripperState_Response
+
+        contract = PREFIX["gripper"] + "/get_state"
+        target = self.bindings["gripper"]
+        ATLAS.find_unique_capability(contract_id=contract, provider_id=target, transport="grpc")
+        edge = ATLAS.connect_capability(consumer_id=self.provider.id, provider_id=target,
+                                        contract_id=contract, transport="grpc")
+        try:
+            with grpc.insecure_channel(edge.endpoint) as channel:
+                rpc = channel.unary_unary("/robonix.contracts.RobonixPrimitiveGripperGetState/GetGripperState",
+                    request_serializer=GetGripperState_Request.SerializeToString,
+                    response_deserializer=GetGripperState_Response.FromString)
+                result = rpc(GetGripperState_Request(), timeout=3)
+                if not result.ok:
+                    raise ValueError(result.message)
+                return MessageToDict(result, preserving_proto_field_name=True,
+                                     always_print_fields_with_no_presence=True)
+        finally:
+            edge.close()
 
     def hand_state(self):
         """Read the existing standard ROS hand stream without redefining it as RPC."""
@@ -158,6 +178,7 @@ class AtlasClient:
             self.hand_stream = None
 
     async def _call(self, group, method, arguments):
+        method = {("detector", "detect"): "detect_object", ("planner", "plan"): "grasp_request"}.get((group, method), method)
         target = self.bindings[group]
         contract = f"{PREFIX[group]}/{method}"
         cap = ATLAS.find_unique_capability(
@@ -191,7 +212,9 @@ class AtlasClient:
                 )
             if not response["ok"]:
                 # Preserve machine-readable semantic codes across service hops.
-                raise ValueError(response["message"])
+                code = response.get("error_code", "")
+                message = response["message"]
+                raise ValueError(message if not code or message.startswith(code) else f"{code}: {message}")
             return (
                 json.loads(response["result_json"])
                 if "result_json" in response
@@ -204,7 +227,7 @@ class AtlasClient:
         return asyncio.run(self._call(group, method, arguments))
 
     def exchange(self, group, method, payload):
-        return self.call(group, method, request_json=dumps(payload))
+        return self.call(group, method, **payload)
 
 
 async def respond(response_type, fn, *args):

@@ -8,6 +8,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
+from uuid import UUID
 
 import yaml
 
@@ -34,6 +35,9 @@ class ProfileDefaultsTest(unittest.TestCase):
         workcell = SimpleNamespace(
             max_speed=0.2, depth_calibrated=False, maximum_error=0.001, grasp_z=0.1
         )
+        workcell.config = {"destination_aliases": {"box": "bin"}}
+        workcell.destinations = {"bin": {}}
+        workcell.require_name = Mock()
         workcell.calibrated = lambda profile: workcell
         self.workcell = workcell
 
@@ -54,6 +58,28 @@ class ProfileDefaultsTest(unittest.TestCase):
         profiles = self.profiles(("sideways", "tabletop"), default="sideways")
         self.assertEqual(profiles.get("default")[0], "sideways")
         self.assertEqual(profiles.get("tabletop")[0], "tabletop")
+
+    def test_invalid_policy_rejected_before_any_action(self):
+        for value in ({"auto_place": "true"}, {"auto_place": True}, {"auto_home": True},
+                      {"auto_enable_arm": 1}, {"arm_enable_timeout_s": 0},
+                      {"auto_place": True, "default_place_destination": "typo"}):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.profile["execution"] = value
+                self.profiles()
+
+    def test_per_profile_actions_are_isolated(self):
+        self.profile["execution"] = dict(auto_enable_arm=True, auto_place=True, default_place_destination="box")
+        profiles = self.profiles(("tabletop", "hold"))
+        target = Path(self.temp.name) / "profiles.yaml"
+        del profiles.profiles["hold"]["execution"]
+        target.write_text(yaml.safe_dump(dict(profiles=profiles.profiles)))
+        cfg = dict(profiles_path=str(target), default_profile_id="tabletop")
+        profiles = Profiles(cfg, self.workcell)
+        self.assertEqual(profiles.get("")[1]["execution"]["default_place_destination"], "bin")
+        self.assertFalse(profiles.get("hold")[1]["execution"]["auto_place"])
+        self.assertFalse(profiles.get("hold")[1]["execution"]["auto_enable_arm"])
+        with self.assertRaisesRegex(ValueError, "profiles"):
+            Profiles(dict(cfg, auto_place=True), self.workcell)
 
     def test_real_profile_named_default_takes_precedence(self):
         profiles = self.profiles(("default", "tabletop"))
@@ -83,69 +109,50 @@ class ProfileDefaultsTest(unittest.TestCase):
         tasks.profiles = self.profiles(("tabletop", "sideways"))
         tasks.base_workcell = SimpleNamespace(frame="base", destinations={"bin": {}})
         tasks.destination_aliases = {"box": "bin"}
-        tasks.auto_place = True
-        tasks.default_place_destination = "bin"
-        tasks.auto_home = True
+        tasks.profiles.execution["tabletop"].update(auto_place=True, default_place_destination="bin")
         tasks.client = Mock()
         result = tasks.destinations()
         self.assertEqual(result["default_profile_id"], "tabletop")
         self.assertEqual(result["available_profile_ids"], ["sideways", "tabletop"])
         self.assertTrue(result["automatic_actions"]["auto_place"])
         self.assertEqual(result["destinations"][0]["aliases"], ["box"])
+        self.assertEqual(set(result["request_ids"]), {"pick", "place", "home"})
+        ids = [*result["request_ids"].values(), *tasks.destinations()["request_ids"].values()]
+        self.assertEqual(len(set(ids)), 6)
+        self.assertTrue(all(UUID(value).version == 4 for value in ids))
         self.assertEqual(tasks.client.mock_calls, [])
 
-    def test_discovery_reports_actual_deployment_followups_for_all_switches(self):
-        for auto_place in (False, True):
-            for auto_home in (False, True):
-                with self.subTest(auto_place=auto_place, auto_home=auto_home):
-                    tasks = object.__new__(PickTasks)
-                    tasks.profiles = self.profiles()
-                    tasks.base_workcell = SimpleNamespace(frame="base", destinations={})
-                    tasks.destination_aliases = {}
-                    tasks.auto_place = auto_place
-                    tasks.auto_home = auto_home
-                    tasks.default_place_destination = "bin" if auto_place else ""
-                    policy = tasks.destinations()["invocation_policy"]
-                    self.assertEqual(policy["recommended_pick_options"], {
-                        "completion_mode": "configured", "profile_id": ""
-                    })
-                    expected = ["pick"]
-                    if auto_place:
-                        expected.append("place")
-                    if auto_home:
-                        expected.append("home")
-                    self.assertEqual(policy["configured_pick_steps"], expected)
-                    self.assertEqual(policy["configured_place_steps"], ["place", "home"] if auto_home else ["place"])
-                    self.assertTrue(policy["manual_requires_explicit_user_override"])
-
-    def test_ordinary_pick_keeps_followups_but_explicit_manual_is_respected(self):
-        for mode in (None, "manual"):
-            with self.subTest(mode=mode):
+    def test_discovery_and_execution_agree_on_pick_sequence(self):
+        for enabled in (False, True):
+            with self.subTest(auto_place=enabled):
                 tasks = object.__new__(PickTasks)
                 tasks.profiles = self.profiles()
-                tasks.auto_place = True
-                tasks.auto_home = True
-                tasks.default_place_destination = "bin"
-                tasks._update = Mock()
-                tasks._stage = Mock()
-                tasks._completed_step = Mock()
+                tasks.base_workcell = SimpleNamespace(frame="base", destinations={"bin": {}})
+                tasks.destination_aliases = {}
+                tasks.profiles.execution["tabletop"].update(auto_place=enabled, default_place_destination="bin")
+                tasks._stage = tasks._update = tasks._completed_step = Mock()
                 tasks._pick_only = Mock(return_value={"holding": "CONFIRMED"})
-                tasks._place = Mock(return_value={
-                    "destination": "bin", "evidence": {}, "final_pose": {"stage": "place"}
-                })
-                tasks._automatic_home = Mock(return_value={"final_pose": {"stage": "home"}})
-                kwargs = {} if mode is None else {"completion_mode": mode}
-                result = tasks._pick({}, "potato", "", **kwargs)
-                if mode is None:
-                    tasks._place.assert_called_once()
-                    tasks._automatic_home.assert_called_once()
-                    self.assertEqual(result["holding"], "RELEASED")
-                    self.assertTrue(result["auto_home_completed"])
-                else:
-                    tasks._place.assert_not_called()
-                    tasks._automatic_home.assert_not_called()
-                    self.assertEqual(result["holding"], "CONFIRMED")
-                    self.assertFalse(result["auto_home_completed"])
+                tasks._place = Mock(return_value=dict(destination="bin", evidence={}))
+                tasks._home = Mock(return_value={"final_pose": {}})
+                policy = tasks.destinations()["invocation_policy"]
+                self.assertEqual(policy["configured_pick_steps"], ["pick", "place", "home"] if enabled else ["pick"])
+                self.assertEqual(policy["configured_place_steps"], ["place"])
+                result = tasks._pick({}, "block", "")
+                self.assertEqual(result["holding"], "RELEASED" if enabled else "CONFIRMED")
+                self.assertEqual(tasks._place.called, enabled)
+                self.assertEqual(tasks._home.called, enabled)
+
+    def test_failed_placement_does_not_start_home(self):
+        tasks = object.__new__(PickTasks)
+        tasks.profiles = self.profiles()
+        tasks.profiles.execution["tabletop"].update(auto_place=True, default_place_destination="bin")
+        tasks._stage = tasks._update = tasks._completed_step = Mock()
+        tasks._pick_only = Mock(return_value={"holding": "CONFIRMED"})
+        tasks._place = Mock(side_effect=ValueError("RELEASE_NOT_CONFIRMED"))
+        tasks._home = Mock()
+        with self.assertRaisesRegex(ValueError, "RELEASE_NOT_CONFIRMED"):
+            tasks._pick({}, "block", "")
+        tasks._home.assert_not_called()
 
     def test_place_forwards_resolved_id_and_preserves_carried_profile(self):
         for supplied, expected in (("default", "tabletop"), ("", "sideways")):
@@ -153,7 +160,6 @@ class ProfileDefaultsTest(unittest.TestCase):
                 tasks = object.__new__(PickTasks)
                 tasks.profiles = self.profiles(("tabletop", "sideways"))
                 tasks.carrying = {"profile_id": "sideways"}
-                tasks.auto_home = False
                 tasks._check_cancel = Mock()
                 tasks._update = Mock()
                 tasks._completed_step = Mock()
@@ -181,32 +187,29 @@ class McpProfileDefaultsTest(unittest.TestCase):
             for schema in (tools[action].inputSchema, schemas[action]):
                 with self.subTest(action=action, schema=schema):
                     self.assertNotIn("profile_id", schema["required"])
-                    self.assertNotIn("completion_mode", schema["required"])
+                    self.assertNotIn("completion_mode", schema["properties"])
                     self.assertIn("request_id", schema["required"])
                     self.assertEqual(schema["properties"]["profile_id"]["default"], "")
-                    self.assertEqual(schema["properties"]["completion_mode"]["default"], "configured")
-                    self.assertEqual(schema["properties"]["completion_mode"]["description"], module.COMPLETION_MODE_DESCRIPTIONS[action])
+
+    def test_reject_removed_call_overrides_before_dispatch(self):
+        module = self.module
+        with patch.object(module, "execute_action", new_callable=AsyncMock) as execute:
+            for name, params in (("pick", {"object_description": "block"}),
+                                 ("place", {"destination": "bin", "pose_json": ""})):
+                with self.subTest(name=name), self.assertRaisesRegex(TypeError, "completion_mode"):
+                    asyncio.run(module.app.call_tool(
+                        name, dict(params, request_id="stale", completion_mode="manual")
+                    ))
+            execute.assert_not_called()
 
     def test_omitted_profile_reaches_generated_request_as_empty_string(self):
         module = self.module
         response = SimpleNamespace(to_dict=lambda: {"state": "PENDING"})
         with patch.object(module, "execute_action", new_callable=AsyncMock, return_value=response) as execute:
-            asyncio.run(module.pick(object_description="potato", request_id="pick-1"))
+            asyncio.run(module.app.call_tool("pick", dict(object_description="potato", request_id="pick-1")))
             self.assertEqual(execute.call_args.args[1].profile_id, "")
-            self.assertEqual(execute.call_args.args[1].completion_mode, "configured")
-            asyncio.run(module.place(destination="bin", request_id="place-1", pose_json=""))
+            asyncio.run(module.app.call_tool("place", dict(destination="bin", request_id="place-1", pose_json="")))
             self.assertEqual(execute.call_args.args[1].profile_id, "")
-            self.assertEqual(execute.call_args.args[1].completion_mode, "configured")
-
-    def test_explicit_manual_is_not_rewritten_by_tool_wrapper(self):
-        module = self.module
-        response = SimpleNamespace(to_dict=lambda: {"state": "PENDING"})
-        with patch.object(module, "execute_action", new_callable=AsyncMock, return_value=response) as execute:
-            asyncio.run(module.pick(object_description="potato", request_id="pick-manual", completion_mode="manual"))
-            self.assertEqual(execute.call_args.args[1].completion_mode, "manual")
-            asyncio.run(module.place(destination="bin", request_id="place-manual", pose_json="", completion_mode="manual"))
-            self.assertEqual(execute.call_args.args[1].completion_mode, "manual")
-
 
 if __name__ == "__main__":
     unittest.main()

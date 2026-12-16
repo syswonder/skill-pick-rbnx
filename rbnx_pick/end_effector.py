@@ -13,25 +13,58 @@ class EndEffector:
                 "INVALID_CONFIG: end_effector_kind must be gripper or hand"
             )
         self.max_age = config.get("tool_feedback_max_age_s", 2.0)
-        self.transport = config.get("hand_feedback_transport", "ros2")
-        self.gripper_transport = config.get("gripper_feedback_transport", "snapshot")
+        if isinstance(self.max_age, bool) or not 0 < self.max_age <= 10:
+            raise ValueError("INVALID_CONFIG: tool_feedback_max_age_s must be in (0,10]")
+        self.width_required = False
+        self.transport = config.get("hand_feedback_transport", "mcp")
+        self.gripper_transport = config.get("gripper_feedback_transport", "grpc")
+        if self.gripper_transport not in ("ros2", "grpc") or self.transport not in ("ros2", "mcp"):
+            raise ValueError("INVALID_CONFIG: unknown feedback transport")
         self.info = None
         self.last_action = None
 
     def state(self):
-        method = "state_snapshot" if self.kind == "gripper" else "state_joint_snapshot"
-        if self.kind == "hand" and self.transport == "ros2":
-            state = self.client.hand_state()
-        elif self.kind == "gripper" and self.gripper_transport == "ros2":
-            measured = self.client.topic_snapshot(
-                "gripper", "state", "gripper/msg/GripperState"
-            )
+        if self.kind == "hand":
+            if self.transport == "ros2":
+                state = self.client.hand_state()
+            else:
+                measured = self.client.call("hand", "get_state")
+                state = dict(joints=measured["state"]["joints"], moving=measured["moving"],
+                             faults=measured["faults"], sampled_at_unix_s=measured["sampled_at_unix_s"])
+                contacts = measured["contacts"]
+                valid = measured["contact_forces_valid"]
+                if type(valid) is not bool or not isinstance(contacts, list) or (not valid and contacts):
+                    raise ValueError("INVALID_STATE: inconsistent hand contact validity")
+                if valid:
+                    forces = {}
+                    for site in contacts:
+                        name, force = site["name"], site["force_n"]
+                        if (not isinstance(name, str) or not name.strip() or name in forces
+                                or type(force) not in (int, float) or not math.isfinite(force) or force < 0):
+                            raise ValueError("INVALID_STATE: invalid contact site or force")
+                        forces[name] = force
+                    state["contact_forces_n"] = forces
+        else:
+            if self.gripper_transport == "grpc":
+                result = self.client.gripper_state()
+                if result.get("faults"):
+                    raise ValueError(f"DEVICE_FAULT: {result['faults']}")
+                measured = result["state"]
+            else:
+                measured = self.client.topic_snapshot("gripper", "state", "gripper/msg/GripperState")
             if measured["grasp_state"] not in (1, 2, 3) or measured[
                 "motion_state"
             ] not in (1, 2):
                 raise ValueError("STALE_FEEDBACK: gripper contact or motion is unknown")
             stamp = measured["stamp"]
+            if (type(stamp["sec"]) is not int or type(stamp["nanosec"]) is not int
+                    or not 0 <= stamp["nanosec"] < 10**9):
+                raise ValueError("STALE_FEEDBACK: invalid gripper acquisition time")
+            if measured["opening_width_valid"] and (
+                    not math.isfinite(measured["opening_width_m"]) or measured["opening_width_m"] < 0):
+                raise ValueError("INVALID_STATE: invalid measured jaw opening")
             state = {
+                "grasp_state": measured["grasp_state"],
                 "holding": measured["grasp_state"] == 2,
                 "moving": measured["motion_state"] == 1,
                 "faults": [],
@@ -39,8 +72,18 @@ class EndEffector:
                 "opening_width_valid": measured["opening_width_valid"],
                 "opening_width_m": measured["opening_width_m"],
             }
-        else:
-            state = self.client.call(self.kind, method)
+        if type(state.get("moving")) is not bool:
+            raise ValueError("STALE_FEEDBACK: unknown tool motion")
+        if self.kind == "gripper" and type(state.get("holding")) is not bool:
+            raise ValueError("STALE_FEEDBACK: unknown gripper contact")
+        if self.kind == "hand":
+            axes = [item["name"] for item in state["joints"]]
+            if (not axes or len(axes) != len(set(axes)) or not all(axes)
+                    or (self.info and set(axes) != {item["name"] for item in self.info["joints"]})
+                    or not all(type(item["value"]) in (int, float) and 0 <= item["value"] <= 1 for item in state["joints"])):
+                raise ValueError("INVALID_STATE: invalid measured hand axes")
+        if state.get("grasp_state") == 3:
+            raise ValueError("GRASP_SLIPPING: contact is slipping; tool is not empty")
         if state.get("faults"):
             raise ValueError(f"DEVICE_FAULT: end effector reports {state['faults']}")
         stamp = state.get("sampled_at_unix_s")
@@ -73,6 +116,12 @@ class EndEffector:
                 raise ValueError(
                     "MISSING_CAPABILITY: expected-width grip form is unsupported"
                 )
+            self.width_required = (tool.get("use_expected_width", False)
+                                   or not info["grip_without_expected_object_width_supported"])
+            if info.get("opening_width_range_valid") and not (
+                    0 <= info["min_opening_width_m"] <= info["max_opening_width_m"]
+                    and math.isfinite(info["max_opening_width_m"])):
+                raise ValueError("INVALID_STATE: invalid gripper opening range")
             if tool.get("relative_effort", 0) and not info["grip_effort_configurable"]:
                 raise ValueError("MISSING_CAPABILITY: relative effort unsupported")
             if tool.get("relative_speed", 0) and not (
@@ -83,6 +132,8 @@ class EndEffector:
             info = self.client.call("hand", "info")
             self.info = info
             names = {item["name"] for item in info["joints"]}
+            if not all(names) or len(names) != len(info["joints"]):
+                raise ValueError("INVALID_STATE: duplicate or empty hand axes")
             for targets in profile["end_effector"]["postures"].values():
                 if not set(targets) <= names:
                     raise ValueError(
@@ -93,7 +144,15 @@ class EndEffector:
                     raise ValueError(
                         "MISSING_CAPABILITY: hand preset contains unknown axes"
                     )
-        return self.state()
+        measured = self.state()
+        if self.kind == "hand":
+            tool = profile["end_effector"]
+            used = {name for posture in tool["postures"].values() for name in posture}
+            if not used.issubset(item["name"] for item in measured["joints"]):
+                raise ValueError("MISSING_CAPABILITY: missing hand joint feedback")
+            if tool["holding"]["mode"] == "contact" and "contact_forces_n" not in measured:
+                raise ValueError("MISSING_CAPABILITY: contact mode needs measured contact_forces_n")
+        return measured
 
     def validate_action(self, action):
         if self.kind == "gripper" and self.info["opening_width_range_valid"]:
@@ -104,7 +163,7 @@ class EndEffector:
                 )
         if (
             self.kind == "gripper"
-            and not self.info["grip_without_expected_object_width_supported"]
+            and self.width_required
         ):
             width = action.get("estimated_width_m")
             if width is None or not math.isfinite(width) or width < 0:
@@ -135,10 +194,7 @@ class EndEffector:
                     raise ValueError(
                         "MISSING_CAPABILITY: requested relative grip setting is unsupported"
                     )
-                width_required = (
-                    tool.get("use_expected_width", False)
-                    or not self.info["grip_without_expected_object_width_supported"]
-                )
+                width_required = self.width_required
                 width = action.get("estimated_width_m")
                 if width_required and (
                     width is None or not math.isfinite(width) or width < 0
@@ -202,7 +258,10 @@ class EndEffector:
         rule = profile["end_effector"]["holding"]
         measured = {item["name"]: item["value"] for item in state["joints"]}
         if rule["mode"] == "contact":
-            forces = state.get("contact_forces_n", {})
+            forces = state.get("contact_forces_n")
+            if not isinstance(forces, dict) or not all(
+                    type(v) in (int, float) and math.isfinite(v) and v >= 0 for v in forces.values()):
+                raise ValueError("STALE_FEEDBACK: missing or invalid hand contact measurements")
             return (
                 len(forces) >= rule["minimum_contacts"]
                 and sum(
@@ -230,6 +289,8 @@ class EndEffector:
                     <= profile["end_effector"].get("opening_tolerance_m", 0.002)
                 )
             return stopped
+        if stage == "RELEASE" and self.holding(state, profile):
+            return False
         key = "preshape" if stage == "PRESHAPE" else "release"
         posture = action.get(
             "active_posture", action.get(key, profile["end_effector"][key])

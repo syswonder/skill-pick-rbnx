@@ -2,14 +2,13 @@
 
 import importlib
 import asyncio
+import inspect
 import ipaddress
 import json
 import os
 from pathlib import Path
-from typing import Annotated
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
-from pydantic import Field
 from robonix_api import Err, Ok, Skill
 from .async_protocol import operation_fields, operation_key
 from .tasks import PickTasks
@@ -23,11 +22,21 @@ provider = Skill(
 component = None
 client = None
 
+
+class PickMCP(FastMCP):
+    async def call_tool(self, name, arguments):
+        # FastMCP drops unknown arguments. Never silently discard an old
+        # caller's request to hold an object instead of placing it.
+        if name in ("pick", "place"):
+            inspect.signature(pick if name == "pick" else place).bind(**arguments)
+        return await super().call_tool(name, arguments)
+
+
 # One MCP status/cancel tool serves all contract aliases. The public low-level
 # app API permits optional run_id AND legacy operation_id; the core's generated
 # message shim currently makes every input field mandatory.
 bind_host = os.environ.get("ROBONIX_PROVIDER_BIND_HOST", "0.0.0.0")
-app = FastMCP("pick", transport_security=TransportSecuritySettings(
+app = PickMCP("pick", transport_security=TransportSecuritySettings(
     enable_dns_rebinding_protection=ipaddress.ip_address(bind_host).is_loopback,
     allowed_hosts=["127.0.0.1:*", "localhost:*", "[::1]:*"],
 ))
@@ -39,31 +48,17 @@ OPERATION_SCHEMA = {
     "additionalProperties": False,
 }
 
-COMPLETION_MODE_DESCRIPTIONS = {
-    "pick": (
-        "Omit this parameter for ordinary requests: configured follows deployment auto-place/home. "
-        "Not mentioning placement or return does NOT mean hold-only. "
-        "manual disables automatic followups and is ONLY for an explicit user override "
-        "(hold-only/no-place/no-return, different destination, or a requested custom sequence)."
-    ),
-    "place": (
-        "Omit this parameter for ordinary placement, including a different destination: "
-        "configured keeps deployment auto-home. manual is ONLY for an explicit no-return "
-        "request or a user-requested custom sequence that handles home. "
-        "Not mentioning return does NOT disable auto-home."
-    ),
-}
-
-
 def declare_async_contracts():
     types = importlib.import_module("pick_pilot_mcp")
     for action, message in (("pick", "Pick"), ("place", "Place")):
         schema = getattr(types, message + "_Request").json_schema()
-        defaults = {"profile_id": "", "completion_mode": "configured"}
-        schema["required"] = [name for name in schema.get("required", []) if name not in defaults]
-        for name, default in defaults.items():
-            schema["properties"][name]["default"] = default
-        schema["properties"]["completion_mode"]["description"] = COMPLETION_MODE_DESCRIPTIONS[action]
+        schema["required"] = [name for name in schema.get("required", []) if name != "profile_id"]
+        schema["properties"]["profile_id"]["default"] = ""
+        schema["properties"]["request_id"]["description"] = (
+            f"For a new task, copy request_ids.{action} from a fresh destinations() call. "
+            "Reuse only for retransmission of the same action."
+        )
+        schema["additionalProperties"] = False
         provider.declare_mcp(
             "robonix/skill/pick/" + action, provider.mcp_endpoint,
             input_schema_json=json.dumps(schema), description=TOOLS[action][1],
@@ -158,29 +153,29 @@ def dispatch(tool, request):
 TOOLS = {
     "pick": (
         "Pick",
-        "For plain '抓取X'/'pick X', OMIT completion_mode (default configured); follow deployment auto-place/home. Not mentioning place/return does NOT mean hold-only. Use manual ONLY for explicit user overrides. Read destinations for deployment policy. "
-        "Use this skill for an end-user grasp request, rather than rebuilding its detector/planner/arm workflow. "
-        "Configured pick performs enabled automatic placement/home inside ONE task; task success includes those actions, not just holding. "
-        "Do not append redundant place/home. A requested destination matching the default (including aliases) can use configured pick. "
-        "Only explicit hold-only/no-place/no-return, a different destination, or a user-requested custom sequence justifies manual. "
-        "For another destination, sequence pick(manual) then place at that destination; place normally keeps configured auto-home. "
-        "Executor waits through completion. After auto placement holding=RELEASED; inspect completed_steps for partial failure results. "
-        "Use a fresh UUID request_id. Omit profile_id for deployment default; never invent a name. Read destinations for available_profile_ids.",
+        "For each new pick, call destinations() first and copy request_ids.pick exactly as request_id. "
+        "Check profile_execution for the selected profile. With auto_place=true, a single pick "
+        "places at the default destination and returns home. Otherwise lift and hold. Do not add "
+        "extra actions or override the policy. If the request conflicts with the policy, ask before "
+        "moving. Never invent sequential IDs. Omit profile_id for the deployment default. "
+        "Executor waits for the whole task; never retry an uncertain physical action.",
     ),
     "place": (
         "Place",
-        "Place a confirmed held object. OMIT completion_mode (configured) to keep deployment auto-home. Use manual ONLY if the user explicitly forbids return or requests a custom sequence that handles home. Do not invent a separate home step. "
-        "For a different explicit destination, preceding pick must use manual to avoid automatic placement at the default first. "
-        "A destination matching the default can instead use one configured pick. Resolve names via destinations; exactly one destination or SI pose_json, unused field empty. "
-        "Executor waits through configured auto-home. Use a fresh UUID request_id. Omit profile_id to retain the held object's pick profile, falling back to deployment default.",
+        "Place a confirmed held object at a destination or pose_json (only one nonempty). "
+        "Standalone place does not return home. Use destinations().request_ids.place for a new task; omit profile_id to retain "
+        "the held object's profile.",
     ),
     "home": (
         "Home",
-        "Move to the taught initial pose. Carrying an object requires allow_home_with_object=true, a tracked pick and fresh holding feedback; the end effector must be stationary. Executor automatically waits for terminal status. Use a unique request_id and pose_name home or blank. No automatic gripper action.",
+        "Move the empty, stationary tool to a taught joint target. Use destinations().request_ids.home for a new task and "
+        "pose_name home or blank. Never release an object to satisfy this request.",
     ),
     "destinations": (
         "Destinations",
-        "Read deployment invocation_policy (recommended options and full configured steps), automatic_actions, default_profile_id, available_profile_ids, destination names, aliases and release rules without movement. Plain pick uses this policy; resolve explicit overrides BEFORE starting. Do not browse deployment files while holding.",
+        "Get fresh request_ids for pick, place and home before each new task. Read profile_execution, "
+        "invocation_policy, automatic_actions, default_profile_id, available_profile_ids and destinations without motion. "
+        "Check for conflicting requests BEFORE starting.",
     ),
 }
 
@@ -216,20 +211,18 @@ for name in ("home", "destinations"):
 
 
 @app.tool(description=TOOLS["pick"][1])
-async def pick(object_description: str, request_id: str, profile_id: str = "",
-               completion_mode: Annotated[str, Field(description=COMPLETION_MODE_DESCRIPTIONS["pick"])] = "configured") -> dict:
+async def pick(object_description: str, request_id: str, profile_id: str = "") -> dict:
     types = importlib.import_module("pick_pilot_mcp")
     request = types.Pick_Request(object_description=object_description, request_id=request_id,
-                                 profile_id=profile_id, completion_mode=completion_mode)
+                                 profile_id=profile_id)
     return (await execute_action("pick", request, types.Pick_Response)).to_dict()
 
 
 @app.tool(description=TOOLS["place"][1])
-async def place(destination: str, request_id: str, pose_json: str, profile_id: str = "",
-                completion_mode: Annotated[str, Field(description=COMPLETION_MODE_DESCRIPTIONS["place"])] = "configured") -> dict:
+async def place(destination: str, request_id: str, pose_json: str, profile_id: str = "") -> dict:
     types = importlib.import_module("pick_pilot_mcp")
     request = types.Place_Request(destination=destination, request_id=request_id, profile_id=profile_id,
-                                  pose_json=pose_json, completion_mode=completion_mode)
+                                  pose_json=pose_json)
     return (await execute_action("place", request, types.Place_Response)).to_dict()
 
 

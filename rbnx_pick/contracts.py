@@ -18,23 +18,39 @@ def unit_vector(value, name="direction"):
     return vector
 
 
-def segments(candidate, phase):
-    values = candidate.get("segments", {}).get(phase)
-    if values is None:
-        key = {"approach": "grasp_pose", "retreat": "retreat_pose"}[phase]
-        values = [
-            {"pose": candidate[key], "path": candidate["path_constraints"][phase]}
-        ]
-    if not isinstance(values, list) or not 1 <= len(values) <= 32:
-        raise ValueError("INVALID_PLAN: expected one to 32 path segments")
-    for item in values:
-        if item.get("path") not in ("free", "linear"):
-            raise ValueError("INVALID_PLAN: unsupported path constraint")
-    return values
+def motion_steps(phases, placing=False):
+    """Reject arbitrary instructions, skipped safety barriers and load-state mismatches."""
+    stages = [step["stage"] for step in phases]
+    if not 1 <= len(stages) <= 70:
+        raise ValueError("INVALID_PLAN: invalid number of phases")
+    if placing:
+        order = ["LIFT", "TRANSFER", "PREPLACE", "DESCEND_TO_RELEASE", "RELEASE", "RETREAT"]
+        if stages != [s for s in order if s in stages] or "RELEASE" not in stages:
+            raise ValueError("INVALID_PLAN: invalid placement sequence")
+    else:
+        main = [s for s in stages if s not in ("PRESHAPE", "VERIFY")]
+        if (stages.count("PRESHAPE") != 1 or not main or main[0] != "PREGRASP"
+                or stages[-1] != "VERIFY" or main.count("CLOSE") != 1
+                or "APPROACH" not in stages or "RETREAT" not in stages
+                or stages.index("PRESHAPE") > stages.index("APPROACH")
+                or stages.index("VERIFY") < stages.index("CLOSE")
+                or main != ["PREGRASP"] + ["APPROACH"] * main.count("APPROACH")
+                           + ["CLOSE"] + ["RETREAT"] * main.count("RETREAT")):
+            raise ValueError("INVALID_PLAN: invalid grasp sequence")
+    attached = placing
+    for step in phases:
+        stage = step["stage"]
+        if stage in ("CLOSE", "RELEASE"):
+            attached = stage == "CLOSE"
+        elif stage not in ("PRESHAPE", "VERIFY"):
+            path = "free" if stage in ("TRANSFER", "PREGRASP") else "linear"
+            if step["path"] != path or step["attached"] != attached or not 0 < step["speed_scale"] <= 1:
+                raise ValueError("INVALID_PLAN: path, load or speed inconsistent")
+            yield step
 
 
 def validate_candidate(candidate, workcell, observation):
-    if candidate.get("schema_version", SCHEMA_VERSION) != SCHEMA_VERSION:
+    if candidate["schema_version"] != SCHEMA_VERSION:
         raise ValueError("INVALID_PLAN: unsupported schema version")
     if candidate["calibration_id"] != observation["calibration_id"]:
         raise ValueError("CALIBRATION_MISMATCH: plan and observation differ")
@@ -43,12 +59,6 @@ def validate_candidate(candidate, workcell, observation):
     if not math.isfinite(candidate["valid_until"]):
         raise ValueError("INVALID_PLAN: invalid expiry")
     unit_vector(candidate["approach_direction"])
-    for key in ("pregrasp_pose", "grasp_pose", "retreat_pose"):
-        workcell.validate_pose(candidate[key])
-    for phase in ("approach", "retreat"):
-        for item in segments(candidate, phase):
-            workcell.validate_pose(item["pose"])
-    action = candidate["end_effector_action"]
-    if action.get("kind") not in ("gripper", "hand"):
-        raise ValueError("INVALID_PLAN: unsupported end effector")
+    for step in motion_steps(candidate["phases"]):
+        workcell.validate_pose(step["pose"])
     return candidate

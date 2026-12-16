@@ -6,12 +6,12 @@ import json
 import threading
 import time
 from uuid import uuid4
-import numpy as np
-from scipy.spatial.transform import Rotation
+import hashlib
+import os
 
-from .scene import Profiles, Workcell, bounded, downward, near, path, pose_at
+from .scene import Profiles, Workcell, path
 from .end_effector import EndEffector
-from .contracts import validate_candidate, segments
+from .contracts import validate_candidate, motion_steps
 
 ACTIVE = {"QUEUED", "RUNNING", "CANCELING"}
 
@@ -29,7 +29,7 @@ class PickTasks:
         self.client = client
         self.workcell = Workcell(config)
         self.base_workcell = self.workcell
-        self.destination_aliases = config.get("destination_aliases", {})
+        self.destination_aliases = self.workcell.config.get("destination_aliases", {})
         if not isinstance(self.destination_aliases, dict) or any(
             not isinstance(alias, str) or not alias.strip()
             or not isinstance(name, str) or name not in self.workcell.destinations
@@ -39,25 +39,15 @@ class PickTasks:
             raise ValueError("INVALID_CONFIG: destination_aliases must map aliases to configured destinations")
         self.profiles = Profiles(config, self.workcell)
         self.tool = EndEffector(client, config)
-        self.auto_place = config.get("auto_place", False)
-        self.auto_home = config.get("auto_home", False)
-        for name in ("auto_place", "auto_home"):
-            if type(getattr(self, name)) is not bool:
-                raise ValueError(f"INVALID_CONFIG: {name} must be boolean")
-        destination = config.get("default_place_destination", "")
-        if not isinstance(destination, str):
-            raise ValueError("INVALID_CONFIG: default_place_destination must be a string")
-        self.default_place_destination = self.destination_aliases.get(destination.strip(), destination.strip())
-        if self.auto_place and self.default_place_destination not in self.workcell.destinations:
-            raise ValueError("INVALID_CONFIG: auto_place needs a configured default_place_destination")
-        if self.auto_home:
-            self.workcell.named_pose("home")
-        self.auto_enable_arm = config.get("auto_enable_arm", False)
-        if type(self.auto_enable_arm) is not bool:
-            raise ValueError("INVALID_CONFIG: auto_enable_arm must be boolean")
-        self.arm_enable_timeout = bounded(
-            config.get("arm_enable_timeout_s", 10.0), 0.1, 60, "arm_enable_timeout_s"
-        )
+        self.tool_id = config["end_effector_provider_id"]
+        self.tool_frame = self.workcell.config.get("controlled_frame_id", "flange")
+        self.tool_revision = hashlib.sha256(
+            path(config["profiles_path"]).read_bytes() + self.tool_id.encode()
+            + self.workcell.revision.encode()
+        ).hexdigest()
+        self.plan_id = ""
+        self.recovery_required = False
+        self.reconciliations = []
         self.active_profile = None
         self.file = path(config["task_state_path"])
         self.file.parent.mkdir(parents=True, exist_ok=True)
@@ -71,6 +61,8 @@ class PickTasks:
                 (op["operation_id"], op) for op in data["operations"]
             )
             self.carrying = data["carrying"]
+            self.reconciliations = data.get("reconciliations", [])
+            self.recovery_required = data.get("recovery_required", False)
             for op in self.operations.values():
                 if op["state"] in ACTIVE:
                     op.update(
@@ -80,7 +72,8 @@ class PickTasks:
                             "message": "Check live arm and gripper state before creating a new operation",
                         },
                     )
-                    self.carrying = None
+                    op.update(outcome="INDETERMINATE")
+                    self.recovery_required = True
         self._save()
 
     def _save(self):
@@ -90,15 +83,25 @@ class PickTasks:
                 {
                     "operations": list(self.operations.values()),
                     "carrying": self.carrying,
+                    "recovery_required": self.recovery_required,
+                    "reconciliations": self.reconciliations,
                 },
                 ensure_ascii=False,
                 allow_nan=False,
             )
         )
+        with temp.open("rb") as stream:
+            os.fsync(stream.fileno())
         temp.replace(self.file)
 
     def _update(self, op, **fields):
         with self.lock:
+            if "state" in fields:
+                unknown = fields["state"] == "OUTCOME_UNKNOWN"
+                fields["outcome"] = ("INDETERMINATE" if unknown else
+                                     "PENDING_RESULT" if fields["state"] in ACTIVE else "CONFIRMED")
+                if unknown:
+                    self.recovery_required = True
             op.update(fields, updated_at=time.time())
             self._save()
 
@@ -114,27 +117,23 @@ class PickTasks:
                     "state": "OUTCOME_UNKNOWN",
                     "error": {"code": "UNKNOWN_OPERATION"},
                 }
-            return deepcopy(op)
+            return {**deepcopy(op), "recovery_required": self.recovery_required}
 
     def destinations(self):
         """Expose deployment-owned names before a composed plan starts."""
+        default = self.profiles.execution[self.profiles.default]
         return {
+            # Generate before submission so a caller can reuse the ID on retransmission.
+            "request_ids": {action: uuid4().hex for action in ("pick", "place", "home")},
             "frame_id": self.base_workcell.frame,
             "default_profile_id": self.profiles.default,
             "available_profile_ids": sorted(self.profiles.profiles),
             "invocation_policy": {
-                "recommended_pick_options": {"completion_mode": "configured", "profile_id": ""},
-                "manual_requires_explicit_user_override": True,
-                "configured_pick_steps": ["pick"]
-                + (["place"] if self.auto_place else [])
-                + (["home"] if self.auto_home else []),
-                "configured_place_steps": ["place"] + (["home"] if self.auto_home else []),
+                "configured_pick_steps": ["pick", "place", "home"] if default["auto_place"] else ["pick"],
+                "configured_place_steps": ["place"],
             },
-            "automatic_actions": {
-                "auto_place": self.auto_place,
-                "default_place_destination": self.default_place_destination,
-                "auto_home": self.auto_home,
-            },
+            "automatic_actions": dict(default),
+            "profile_execution": deepcopy(self.profiles.execution),
             "destinations": [
                 {
                     "name": name,
@@ -159,19 +158,23 @@ class PickTasks:
             self.worker.join(timeout=4)
 
     def submit(self, kind, request_id, params):
-        if kind in ("pick", "place"):
-            params = {**params, "completion_mode": self._completion_mode(params.get("completion_mode", ""))}
         if len(request_id) > 128:
             raise ValueError("request_id must be at most 128 characters")
         with self.lock:
             for previous in reversed(self.operations.values()):
                 if request_id and previous["request_id"] == request_id:
-                    previous_params = dict(previous["params"])
-                    if previous["kind"] in ("pick", "place"):
-                        previous_params.setdefault("completion_mode", "configured")
-                    if previous["kind"] != kind or previous_params != params:
-                        raise ValueError("REQUEST_ID_CONFLICT")
+                    if previous["kind"] != kind or previous["params"] != params:
+                        raise ValueError(
+                            f"REQUEST_ID_CONFLICT: ID belongs to {previous['kind']} "
+                            f"run_id={previous['operation_id']} with different parameters. "
+                            "No new action started. Do not enable or retry the arm to resolve an ID conflict. "
+                            "Use destinations().request_ids for a new task only."
+                        )
                     return {"accepted": True, "replayed": True, **deepcopy(previous)}
+            if not request_id.strip():
+                raise ValueError("INVALID_ARGUMENT: request_id required")
+            if self.recovery_required:
+                raise ValueError("RECOVERY_REQUIRED: reconcile uncertain physical outcome before new actions")
             # Terminal state is committed only after execution/stop handling.
             # A finished worker may still be returning for a few instructions;
             # this must not reject the next Executor sequence step as BUSY.
@@ -184,6 +187,7 @@ class PickTasks:
                 "kind": kind,
                 "params": params,
                 "state": "QUEUED",
+                "outcome": "PENDING_RESULT",
                 "stage": "PRECHECK",
                 "motion_operation_id": "",
                 "updated_at": time.time(),
@@ -234,23 +238,34 @@ class PickTasks:
                 },
             )
 
-    def _arm_ready(self):
+    def _inspect_arm(self):
         state = self.client.call("motion", "inspect")
+        if state.get("joint_move_supported") is not True:
+            raise ValueError("MISSING_CAPABILITY: named targets require joint motion")
         if not state["available"]:
             raise ValueError("MISSING_CAPABILITY: motion backend is unavailable")
+        return state
+
+    def _arm_ready(self):
+        state = self._inspect_arm()
         if not state["ready"] or not state["enabled"]:
             raise ValueError(
                 f"DEVICE_NOT_READY: enable the arm and verify stationary feedback {state['faults']}"
             )
+        if not state.get("pose", {}).get("frame_id") or state.get("pose_valid") is False:
+            raise ValueError("INVALID_STATE: no verified arm pose")
         return state["pose"]
 
     def _prepare_arm_for_pick(self, op):
-        if not self.auto_enable_arm:
-            return self._arm_ready()
         self._check_cancel(op)
-        state = self.client.call("motion", "inspect")
-        if not state["available"]:
-            raise ValueError("MISSING_CAPABILITY: motion backend is unavailable")
+        state = self._inspect_arm()
+        if not state.get("pose_valid", bool(state.get("pose"))) or not state.get("pose", {}).get("frame_id"):
+            raise ValueError("INVALID_STATE: pick requires a measured pose or model FK")
+        if not state.get("pose_move_supported") or not state.get("linear_move_supported"):
+            raise ValueError("MISSING_CAPABILITY: pick needs PTP and linear motion with IK, or a trajectory planner")
+        if (self.active_profile["minimum_motion_check"] == "sampled_collision"
+                and state.get("check_level") != "sampled_collision"):
+            raise ValueError("MISSING_CAPABILITY: profile requires collision-checked paths")
         if state["faults"] or not state["stationary"]:
             raise ValueError("DEVICE_NOT_READY: arm must be stationary and fault-free")
         if state["enabled"]:
@@ -258,13 +273,17 @@ class PickTasks:
                 raise ValueError("DEVICE_NOT_READY: enabled arm is not ready")
             self._update(op, arm_enable_attempted=False)
             return state["pose"]
+        if not self.active_profile["execution"]["auto_enable_arm"]:
+            raise ValueError("DEVICE_NOT_READY: arm is disabled and auto_enable_arm is false")
+        if not state.get("enable_supported"):
+            raise ValueError("MISSING_CAPABILITY: automatic enable requires arm/enable")
         self._stage(op, "ENABLE")
         try:
             self._check_cancel(op)
             result = self.client.exchange(
                 "motion",
                 "ensure_ready",
-                {"auto_enable": True, "timeout_s": self.arm_enable_timeout},
+                {"auto_enable": True, "timeout_s": self.active_profile["execution"]["arm_enable_timeout_s"]},
             )
         except Exception as error:
             if str(error).startswith("ENABLE_OUTCOME_UNKNOWN:"):
@@ -288,23 +307,23 @@ class PickTasks:
     def _verify_hold(self):
         state = self._tool_state()
         if not self.tool.holding(state, self.active_profile):
-            self.carrying = None
-            raise ValueError(
+            raise OutcomeUnknown(
                 "HOLD_NOT_CONFIRMED: end effector no longer confirms a stable hold"
             )
         return state
 
-    def _check_poses(self, *poses):
-        return self._check_segments(
-            [{"pose": value, "path": "free"} for value in poses]
-        )
-
-    def _check_segments(self, values):
+    def _check_segments(self, op, values, box, valid_until):
+        self.plan_id = ""
+        if not values:
+            return "no_motion"
         response = self.client.exchange(
-            "motion",
-            "plan_motion",
-            {"poses": [item["pose"] for item in values], "segments": values},
+            "motion", "plan_motion",
+            dict(segments=values, attached_box_m=box, valid_until=valid_until,
+                 tool_revision=self.tool_revision, workcell_revision=self.workcell.revision),
         )
+        self.plan_id = response["plan_id"]
+        self.segment_index = 0
+        self._update(op, plan_id=self.plan_id, check_evidence=response["evidence"])
         level = response["check_level"]
         if (
             self.active_profile["minimum_motion_check"] == "sampled_collision"
@@ -339,12 +358,21 @@ class PickTasks:
                 "path": path_type,
             }
         )
-        if name and named_constraints:
-            payload.update(named_constraints)
+        payload.update(request_id=uuid4().hex, deadline_unix_s=time.time()+30,
+                       tool_revision=self.tool_revision,
+                       attached_box_m=(self.carrying or {}).get("attached_box_m", []) if holding else [])
+        if name:
+            payload.update(named_constraints or {})
+            payload["clearance_valid"] = "clearance" in payload
+            payload.setdefault("clearance", dict(height_m=0., speed_scale=0., calibration='', relative_to_grasp=False,
+                               require_downward_tool=False, vertical_tolerance_deg=0.))
+        else:
+            payload.update(plan_id=self.plan_id, segment_index=self.segment_index)
+            self.segment_index += 1
         with self.lock:
             self._check_cancel(op)
             # The task remains cancelable while the driver acknowledges the command.
-            self._update(op, motion_operation_id="")
+            self._update(op, motion_operation_id="", motion_request_id=payload["request_id"])
         try:
             response = self.client.exchange("motion", method, payload)
             key = response["operation_id"]
@@ -354,21 +382,40 @@ class PickTasks:
                 self._check_cancel(op)
                 result = self.client.exchange("motion", "status", {"operation_id": key})
                 if "phase" in result:
-                    self._update(op, motion_phase=result["phase"])
+                    if result["phase"] != op.get("motion_phase"):
+                        self._update(op, motion_phase=result["phase"])
+                if result.get("outcome") == "INDETERMINATE":
+                    raise OutcomeUnknown(result["message"])
                 if result["state"] == "SUCCEEDED":
                     self._check_cancel(op)
+                    if holding:
+                        self._verify_hold()
                     return result["pose"]
                 if result["state"] not in ("PENDING", "RUNNING"):
                     if "diagnostics" in result:
                         self._update(op, motion_diagnostics=result["diagnostics"])
-                    code = result.get("error_code", result["state"])
+                    code = result.get("error_code") or result["state"]
                     raise RuntimeError(f"{code}: {result['message']}")
                 if holding:
                     self._verify_hold()
                 time.sleep(0.12)
             raise RuntimeError("Motion completion timed out")
-        except Exception:
+        except Canceled:
+            key = op.get("motion_operation_id")
+            if key:
+                try:
+                    final = self.client.exchange("motion", "cancel", {"operation_id": key})
+                    if (final.get("outcome") != "CONFIRMED"
+                            or final["state"] not in ("CANCELED", "SUCCEEDED")):
+                        raise ValueError("motion cancellation not confirmed")
+                except Exception as exc:
+                    raise OutcomeUnknown(f"CANCEL_UNCONFIRMED: {exc}") from exc
+            raise
+        except Exception as error:
             self._stop_arm()
+            self._update(op, stop_confirmed=True)
+            if not isinstance(error, (Canceled, ValueError, OutcomeUnknown)) and not op["motion_operation_id"]:
+                raise OutcomeUnknown(str(error)) from error
             raise
 
     def _tool_action(self, op, stage, *, holding, timeout):
@@ -392,18 +439,27 @@ class PickTasks:
         self._stage(op, stage)
         with self.lock:
             self._check_cancel(op)
-            if stage == "RELEASE":
-                self.carrying = None
-                self._save()
+        dispatched_at = time.time()
+        state = {"moving": True}
         try:
             self.tool.command(stage, action, self.active_profile)
             deadline = time.monotonic() + timeout
             stable = 0
+            previous_stamp = 0
             while time.monotonic() < deadline:
+                self._check_cancel(op)
                 state = self._tool_state()
+                stamp = state["sampled_at_unix_s"]
+                if stamp <= dispatched_at or stamp <= previous_stamp:
+                    time.sleep(0.12)
+                    continue
+                previous_stamp = stamp
                 if self.tool.settled(state, stage, action, self.active_profile):
                     stable += 1
                     if stable >= 3:
+                        if stage == "RELEASE":
+                            self.carrying = None
+                            self._save()
                         return {
                             "holding": holding,
                             "source": f"{self.tool.kind}_feedback",
@@ -423,77 +479,60 @@ class PickTasks:
 
     def _go_named(self, op, stage, current, name, profile):
         # Geometry/target semantics and the complete named route belong to motion.
-        info = self.client.call("motion", "inspect")
+        info = self._inspect_arm()
         if info.get("named_motion_constraints_supported") is not True:
             raise ValueError("MISSING_CAPABILITY: update arm_manipulation for joint-aware named motion and clearance constraints")
         constraints = {"minimum_motion_check": profile["minimum_motion_check"]}
         if profile["approach"]["mode"] != "direction":
             constraints["clearance"] = {
-                "height_m": self.profiles.hover_z(profile),
+                "height_m": (profile["clearance_height_m"] if profile["localization"] == "rgbd"
+                             else profile["approach_height_m"]),
+                "calibration": profile.get("calibration", "default"),
+                "relative_to_grasp": profile["localization"] == "planar",
                 "speed_scale": profile["vertical_speed_scale"],
                 "require_downward_tool": profile["require_downward_tool"],
                 "vertical_tolerance_deg": profile["vertical_tolerance_deg"],
             }
         return self._move(
             op, stage, None, profile["speed_scale"], name=name,
-            holding=bool(self.carrying), named_constraints=constraints,
+            named_constraints=constraints,
         )
-
-    @staticmethod
-    def _completion_mode(value):
-        if not isinstance(value, str) or value not in ("", "configured", "manual"):
-            raise ValueError("INVALID_ARGUMENT: completion_mode must be configured or manual")
-        return value or "configured"
 
     def _completed_step(self, op, name, result):
         with self.lock:
             completed = {**op.get("completed_steps", {}), name: deepcopy(result)}
             self._update(op, completed_steps=completed)
 
-    def _automatic_home(self, op, profile_id):
-        self._stage(op, "AUTO_HOME")
-        self._update(op, phase="HOME")
-        result = self._home(op, "home", profile_id=profile_id)
-        self._completed_step(op, "home", result)
-        return result
-
-    def _pick(self, op, object_description, profile_id, completion_mode="configured"):
-        mode = self._completion_mode(completion_mode)
+    def _pick(self, op, object_description, profile_id):
         key, profile = self.profiles.get(profile_id)
-        place = mode == "configured" and self.auto_place
-        home = mode == "configured" and self.auto_home
-        # Reject an impossible configured workflow before enabling or gripping.
-        if home and not place and profile["allow_home_with_object"] is not True:
-            raise ValueError("HOME_WITH_OBJECT_DISABLED: auto_home without auto_place requires allow_home_with_object=true")
-        self._update(op, phase="PICK", automatic_actions={
-            "auto_place": place,
-            "default_place_destination": self.default_place_destination if place else "",
-            "auto_home": home,
-        })
+        policy = profile["execution"]
+        self._update(op, phase="PICK", automatic_actions=dict(policy))
         picked = self._pick_only(op, object_description, key)
         self._completed_step(op, "pick", picked)
-        result = {**picked, "pick_result": deepcopy(picked), "completion_mode": mode,
-                  "auto_place_completed": False, "auto_home_completed": False}
-        # Follow-up failures never enter the pick recovery loop or repeat grip.
-        if place:
-            self._stage(op, "AUTO_PLACE")
-            placed = self._place(op, self.default_place_destination, key, "", completion_mode="manual")
-            result.update(holding="RELEASED", released=True, destination=placed["destination"],
-                          evidence=placed["evidence"], final_pose=placed["final_pose"],
-                          place_result=placed, auto_place_completed=True)
-        if home:
-            homed = self._automatic_home(op, key)
-            result.update(home_result=homed, final_pose=homed["final_pose"], auto_home_completed=True)
-        return result
+        if not policy["auto_place"]:
+            return {**picked, "auto_place_completed": False}
+
+        # Placement and home never enter grasp recovery, even if a later step fails.
+        self._stage(op, "AUTO_PLACE")
+        placed = self._place(op, policy["default_place_destination"], key, "")
+        self._stage(op, "AUTO_HOME")
+        self._update(op, phase="HOME")
+        homed = self._home(op, "home", profile_id=key)
+        self._completed_step(op, "home", homed)
+        return dict(holding="RELEASED", released=True, destination=placed["destination"],
+                    evidence=placed["evidence"], final_pose=homed["final_pose"],
+                    pick_result=picked, place_result=placed, home_result=homed,
+                    auto_place_completed=True)
 
     def _pick_only(self, op, object_description, profile_id):
         key, profile = self.profiles.get(profile_id)
         self.active_profile = profile
-        self.workcell = self.base_workcell.calibrated(profile)
+        self.workcell = self.base_workcell
         gripper = self._require_tool()
         if self.tool.holding(gripper, profile) or gripper["moving"]:
             raise ValueError("DEVICE_NOT_READY: gripper occupied or still moving")
-        self.carrying = None
+        if self.carrying:
+            raise ValueError("RECOVERY_REQUIRED: previous held object has not been released")
         self._prepare_arm_for_pick(op)
         for attempt in range(1, profile["recovery"]["max_attempts"] + 1):
             self._update(op, attempt=attempt)
@@ -512,16 +551,7 @@ class PickTasks:
                         "RECOVERY_BLOCKED: tool is occupied or not settled"
                     ) from error
                 if getattr(self, "candidate", None):
-                    # A failed close exits along the already validated corridor
-                    # before observation or opening for another attempt.
-                    for segment in segments(self.candidate, "retreat"):
-                        self._move(
-                            op,
-                            "RECOVERY_RETREAT",
-                            segment["pose"],
-                            profile["vertical_speed_scale"],
-                            path_type=segment["path"],
-                        )
+                    raise
                 self._update(op, last_retry_reason=str(error))
 
     def _pick_attempt(self, op, object_description, key, profile):
@@ -538,7 +568,7 @@ class PickTasks:
                     "detector",
                     "detect",
                     {
-                        "object_description": object_description,
+                        "object_name": object_description,
                         "not_before": time.time(),
                         "require_3d": profile["localization"] == "rgbd",
                         "calibration": profile.get("calibration", "default"),
@@ -547,45 +577,45 @@ class PickTasks:
                 break
             except Exception as error:
                 if (
-                    "TARGET_NOT_FOUND" not in str(error)
+                    str(error).partition(":")[0] != "TARGET_NOT_FOUND"
                     or index == len(observations) - 1
                 ):
                     raise
         if detected is None:
             raise ValueError("TARGET_NOT_FOUND: no valid observation")
         self._stage(op, "PLAN")
-        request = {**detected, "profile_id": key}
-        request["end_effector"] = {"kind": self.tool.kind, "metadata": self.tool.info}
+        if not detected["detections"]:
+            raise ValueError("TARGET_NOT_FOUND: no valid detection")
+        info = self.tool.info
+        request = dict(observation=detected["observation"], detection=detected["detections"][0],
+                       profile_id=key, tool=dict(kind=self.tool.kind, tool_id=self.tool_id,
+                       revision=self.tool_revision, tcp_frame_id=self.tool_frame,
+                       opening_width_range_valid=info.get("opening_width_range_valid", False),
+                       max_opening_width_m=info.get("max_opening_width_m", 0.)))
         candidates = self.client.exchange("planner", "plan", request)["candidates"]
         rejected = []
         candidate = None
         for item in candidates:
             validate_candidate(item, self.workcell, detected["observation"])
-            if item["calibration_id"] != self.workcell.calibration_id:
+            if (item["tool_id"] != self.tool_id or item["tool_revision"] != self.tool_revision
+                    or item["workcell_revision"] != self.workcell.revision
+                    or item["object_id"] != request["detection"]["detection_id"]
+                    or item["tcp_frame_id"] != self.tool_frame):
                 raise ValueError(
-                    "CALIBRATION_MISMATCH: skill and planner calibrations differ"
+                    "CALIBRATION_MISMATCH: candidate identity or revision mismatch"
                 )
             if item["end_effector_action"]["kind"] != self.tool.kind:
                 raise ValueError("MISSING_CAPABILITY: candidate end effector mismatch")
             try:
+                if not item["end_effector_action"]["width_valid"]:
+                    item["end_effector_action"].pop("estimated_width_m", None)
                 self.tool.validate_action(item["end_effector_action"])
-                level = self._check_segments(
-                    [
-                        {"pose": item["pregrasp_pose"], "path": "free"},
-                        *segments(item, "approach"),
-                        *segments(item, "retreat"),
-                    ]
-                )
-            except Exception as error:
-                if not any(
-                    code in str(error)
-                    for code in (
-                        "PATH_UNREACHABLE",
-                        "COLLISION_RISK",
-                        "NO_IK",
-                        "NO_GRASP_CANDIDATE",
-                    )
-                ):
+                level = self._check_segments(op, list(motion_steps(item["phases"])),
+                                             item["attached_box_m"], item["valid_until"])
+            except ValueError as error:
+                if str(error).partition(":")[0] not in {
+                    "PATH_UNREACHABLE", "COLLISION_RISK", "NO_IK", "NO_GRASP_CANDIDATE"
+                }:
                     raise
                 rejected.append(
                     {"candidate_id": item["candidate_id"], "reason": str(error)}
@@ -600,7 +630,7 @@ class PickTasks:
             )
         self.candidate = candidate
         self.action = candidate["end_effector_action"]
-        above, grasp = candidate["pregrasp_pose"], candidate["grasp_pose"]
+        grasp = candidate["grasp_pose"]
         self._update(
             op,
             candidate_id=candidate["candidate_id"],
@@ -612,32 +642,28 @@ class PickTasks:
             approach_direction=candidate["approach_direction"],
         )
         evidence, final = None, self._arm_ready()
-        for stage in profile["flow"]:
+        for step in candidate["phases"]:
+            stage = step["stage"]
             if stage == "PRESHAPE":
                 self._tool_action(
                     op, stage, holding=False, timeout=profile["gripper_timeout_s"]
                 )
-            elif stage == "PREGRASP":
-                final = self._move(
-                    op, stage, above, profile["speed_scale"], path_type="free"
-                )
-            elif stage in ("APPROACH", "RETREAT"):
-                if stage == "APPROACH" and time.time() > candidate["valid_until"]:
-                    raise ValueError("STALE_OBSERVATION: plan expired before approach")
-                for segment in segments(candidate, stage.lower()):
-                    final = self._move(
-                        op,
-                        stage,
-                        segment["pose"],
-                        profile["vertical_speed_scale"],
-                        path_type=segment["path"],
-                        holding=stage == "RETREAT",
-                    )
+            elif stage in ("PREGRASP", "APPROACH", "RETREAT"):
+                final = self._move(op, stage, step["pose"], step["speed_scale"],
+                                   path_type=step["path"], holding=step["attached"])
             elif stage == "CLOSE":
+                if time.time() > candidate["valid_until"]:
+                    raise ValueError("STALE_OBSERVATION: plan expired before close")
                 evidence = self._tool_action(
                     op, stage, holding=True, timeout=profile["gripper_timeout_s"]
                 )
                 self.carrying = {
+                    "handle_id": uuid4().hex,
+                    "tool_id": self.tool_id,
+                    "tool_revision": self.tool_revision,
+                    "workcell_revision": self.workcell.revision,
+                    "attached_box_m": candidate["attached_box_m"],
+                    "evidence": evidence,
                     "object_description": object_description,
                     "pick_operation_id": op["operation_id"],
                     "profile_id": key,
@@ -650,17 +676,13 @@ class PickTasks:
                 if profile["verification"]["mode"] == "feedback_and_vision":
                     # Configure the visible object center relative to the TCP;
                     # camera viewpoint/occlusion failures never become success.
-                    expected = np.asarray(final["position_m"]) + Rotation.from_quat(
-                        final["quaternion_xyzw"]
-                    ).apply(
-                        profile["verification"].get("object_center_tool_m", [0, 0, 0])
-                    )
                     visual = self.client.exchange(
                         "detector",
                         "verify",
                         {
                             "object_description": object_description,
-                            "expected_position_m": expected.tolist(),
+                            "tool_pose": final,
+                            "object_center_tool_m": profile["verification"].get("object_center_tool_m", [0, 0, 0]),
                             "tolerance_m": profile["verification"].get(
                                 "tolerance_m", 0.04
                             ),
@@ -672,22 +694,16 @@ class PickTasks:
                         raise ValueError(
                             "VISUAL_VERIFICATION_FAILED: held object not confirmed in image"
                         )
-        return {"holding": "CONFIRMED", "evidence": evidence, "final_pose": final}
+        return {"holding": "CONFIRMED", "evidence": evidence, "final_pose": final,
+                "held_object": deepcopy(self.carrying)}
 
-    def _place(self, op, destination, profile_id, pose_json, completion_mode="configured"):
-        mode = self._completion_mode(completion_mode)
+    def _place(self, op, destination, profile_id, pose_json):
         key, _ = self.profiles.get(profile_id or (self.carrying or {}).get("profile_id", ""))
         self._check_cancel(op)
         self._update(op, phase="PLACE")
-        if op["kind"] == "place":
-            self._update(op, automatic_actions={"auto_place": False, "auto_home": mode == "configured" and self.auto_home})
         placed = self._place_only(op, destination, key, pose_json)
         self._completed_step(op, "place", placed)
-        result = {**placed, "completion_mode": mode, "auto_home_completed": False}
-        if mode == "configured" and self.auto_home:
-            homed = self._automatic_home(op, key)
-            result.update(home_result=homed, final_pose=homed["final_pose"], auto_home_completed=True)
-        return result
+        return placed
 
     def _place_only(self, op, destination, profile_id, pose_json):
         destination = self.destination_aliases.get(destination, destination)
@@ -695,7 +711,7 @@ class PickTasks:
             profile_id or (self.carrying or {}).get("profile_id", "")
         )
         self.active_profile = profile
-        self.workcell = self.base_workcell.calibrated(profile)
+        self.workcell = self.base_workcell
         self.action = (self.carrying or {}).get("action", {"kind": self.tool.kind})
         current = self._arm_ready()
         if not self.carrying:
@@ -704,176 +720,45 @@ class PickTasks:
             )
         self._require_tool()
         self._verify_hold()
+        if self.carrying["profile_id"] != profile_id:
+            raise ValueError("PROFILE_CHANGED: use the profile of the held object")
+        if self.carrying.get("tool_revision") != self.tool_revision:
+            raise ValueError("TOOL_CHANGED: cannot place with another tool or profile revision")
+        from .protocol import empty_observation, empty_detection
+        request = dict(profile_id=profile_id, destination=destination, current_pose=current,
+                       release_pose=json.loads(pose_json) if pose_json else
+                           dict(frame_id="", position_m=[], quaternion_xyzw=[]),
+                       observation=empty_observation(), detection=empty_detection())
         if destination and destination not in self.workcell.destinations:
-            if (
-                "placement" not in profile
-                or "release_offset_m" not in profile["placement"]
-            ):
-                raise ValueError(
-                    "INVALID_CONFIG: visual placement needs placement.release_offset_m"
-                )
+            if "release_offset_m" not in profile.get("placement", {}):
+                raise ValueError("INVALID_CONFIG: visual placement needs placement.release_offset_m")
             self._stage(op, "DETECT_DESTINATION")
-            detected = self.client.exchange(
-                "detector",
-                "detect",
-                {
-                    "object_description": destination,
-                    "not_before": time.time(),
-                    "require_3d": profile["localization"] == "rgbd",
-                    "calibration": profile.get("calibration", "default"),
-                },
-            )
-            planned = self.client.exchange(
-                "planner",
-                "plan_place",
-                {
-                    **detected,
-                    "profile_id": profile_id or self.carrying["profile_id"],
-                    "orientation_xyzw": current["quaternion_xyzw"],
-                },
-            )
-            pose_json = json.dumps(planned["release_pose"])
-        if (
-            profile["localization"] == "rgbd"
-            or profile["approach"]["mode"] == "direction"
-        ):
-            return self._place_depth(op, current, destination, pose_json, profile)
-        if profile["require_downward_tool"] and not downward(
-            current, profile["vertical_tolerance_deg"]
-        ):
-            raise ValueError(
-                "PATH_UNREACHABLE: carried object requires a vertical tool for this profile"
-            )
-        release = (
-            self.workcell.validate_pose(json.loads(pose_json))
-            if pose_json
-            else self.workcell.release_pose(destination, current)
-        )
-        if release["position_m"][2] < self.workcell.grasp_z:
-            raise ValueError(
-                "PATH_UNREACHABLE: release pose is below the taught grasp height"
-            )
-        if profile["require_downward_tool"] and not downward(
-            release, profile["vertical_tolerance_deg"]
-        ):
-            raise ValueError(
-                "PATH_UNREACHABLE: release pose must keep the tool vertical"
-            )
-        height = max(
-            self.profiles.hover_z(profile),
-            release["position_m"][2],
-            current["position_m"][2],
-        )
-        raised, transit = pose_at(current, z=height), pose_at(release, z=height)
-        level = self._check_poses(raised, transit, release)
+            detected = self.client.exchange("detector", "detect", dict(
+                object_name=destination, not_before=time.time(),
+                require_3d=profile["localization"] == "rgbd", calibration=profile.get("calibration", "default")))
+            request.update(observation=detected["observation"], detection=detected["detections"][0])
+        plan = self.client.exchange("planner", "plan_place", request)
+        if plan["workcell_revision"] != self.workcell.revision:
+            raise ValueError("PLAN_INVALIDATED: different workcell")
+        phases = plan["phases"]
+        level = self._check_segments(op, list(motion_steps(phases, placing=True)),
+                                     self.carrying.get("attached_box_m", []), time.time()+self.workcell.timeout)
         self._update(op, check_level=level)
-        for stage, target in (
-            ("LIFT", raised),
-            ("TRANSFER", transit),
-            ("DESCEND_TO_RELEASE", release),
-        ):
-            if not near(current, target, self.workcell.distance, self.workcell.angle):
-                speed = (
-                    profile["speed_scale"]
-                    if stage == "TRANSFER"
-                    else profile["vertical_speed_scale"]
-                )
-                current = self._move(op, stage, target, speed, holding=True)
-        self._verify_hold()
-        evidence = self._tool_action(
-            op, "RELEASE", holding=False, timeout=profile["gripper_timeout_s"]
-        )
-        self._update(op, release_evidence={
-            "released": True, "destination": destination,
-            "evidence": evidence, "pose": current,
-        })
-        if profile["release_retreat"] and not near(
-            current, transit, self.workcell.distance, self.workcell.angle
-        ):
-            current = self._move(
-                op, "RETREAT", transit, profile["vertical_speed_scale"]
-            )
-        return {
-            "released": True,
-            "destination": destination,
-            "evidence": evidence,
-            "final_pose": current,
-        }
-
-    def _place_depth(self, op, current, destination, pose_json, profile):
-        release = (
-            self.workcell.validate_pose(json.loads(pose_json))
-            if pose_json
-            else self.workcell.release_pose(destination, current)
-        )
-        approach = np.asarray(
-            profile.get("placement", {}).get(
-                "approach_direction_base",
-                Rotation.from_quat(release["quaternion_xyzw"]).apply([0, 0, 1]),
-            )
-        )
-        above = dict(
-            release,
-            position_m=(
-                np.asarray(release["position_m"])
-                - approach
-                * profile.get("placement_approach_m", profile["approach_height_m"])
-            ).tolist(),
-        )
-        height = max(
-            current["position_m"][2],
-            above["position_m"][2],
-            self.profiles.hover_z(profile),
-        )
-        raised, transit = pose_at(current, z=height), pose_at(above, z=height)
-        level = self._check_segments(
-            [
-                {"pose": value, "path": route}
-                for value, route in (
-                    (raised, "linear"),
-                    (transit, "free"),
-                    (above, "linear"),
-                    (release, "linear"),
-                )
-            ]
-        )
-        self._update(op, check_level=level)
-        for stage, target, path_type in (
-            ("LIFT", raised, "linear"),
-            ("TRANSFER", transit, "free"),
-            ("PREPLACE", above, "linear"),
-            ("DESCEND_TO_RELEASE", release, "linear"),
-        ):
-            if not near(current, target, self.workcell.distance, self.workcell.angle):
-                speed = (
-                    profile["speed_scale"]
-                    if stage == "TRANSFER"
-                    else profile["vertical_speed_scale"]
-                )
-                current = self._move(
-                    op, stage, target, speed, path_type=path_type, holding=True
-                )
-        self._verify_hold()
-        evidence = self._tool_action(
-            op, "RELEASE", holding=False, timeout=profile["gripper_timeout_s"]
-        )
-        self._update(op, release_evidence={
-            "released": True, "destination": destination,
-            "evidence": evidence, "pose": current,
-        })
-        if profile["release_retreat"]:
-            current = self._move(op, "RETREAT", above, profile["vertical_speed_scale"])
-        return {
-            "released": True,
-            "destination": destination,
-            "evidence": evidence,
-            "final_pose": current,
-        }
+        for step in phases:
+            if step["stage"] == "RELEASE":
+                self._verify_hold()
+                evidence = self._tool_action(op, "RELEASE", holding=False, timeout=profile["gripper_timeout_s"])
+                self._update(op, release_evidence=dict(released=True, destination=destination,
+                                                       evidence=evidence, pose=current))
+            else:
+                current = self._move(op, step["stage"], step["pose"], step["speed_scale"],
+                                     path_type=step["path"], holding=step["attached"])
+        return dict(released=True, destination=destination, evidence=evidence, final_pose=current)
 
     def _home(self, op, pose_name, profile_id=""):
         _, profile = self.profiles.get(profile_id or (self.carrying or {}).get("profile_id", ""))
         self.active_profile = profile
-        self.workcell = self.base_workcell.calibrated(profile)
+        self.workcell = self.base_workcell
         current = self._arm_ready()
         jaw = self._tool_state()
         holding = self.tool.holding(jaw, profile)
@@ -881,15 +766,7 @@ class PickTasks:
             raise ValueError(
                 "DEVICE_NOT_READY: end effector is moving; home requires stationary feedback"
             )
-        if holding and profile["allow_home_with_object"] is not True:
-            raise ValueError(
-                "HOME_WITH_OBJECT_DISABLED: the grasp profile sets allow_home_with_object=false"
-            )
-        if holding and not self.carrying:
-            raise ValueError(
-                "HOLD_NOT_CONFIRMED: live holding has no tracked successful pick; inspect the load before home"
-            )
-        if self.carrying:
-            self._verify_hold()
+        if holding or self.carrying:
+            raise ValueError("HOME_WITH_OBJECT_DISABLED: place the held object before returning home")
         final = self._go_named(op, "HOME", current, pose_name or "home", profile)
         return {"final_pose": final, "holding": holding}

@@ -1,18 +1,18 @@
-"""Deployment assets, with a reader for the existing tabletop calibration."""
+"""Task policy and deployment identifiers. Geometry belongs to services."""
 
 import hashlib
 import json
 import math
 import os
-from copy import copy, deepcopy
+from copy import deepcopy
 from pathlib import Path
 
 import numpy as np
-from scipy.spatial.transform import Rotation
+
 
 from .geometry import finite_vector
 from .wire import load_yaml
-from .rgbd import camera_matrix, rigid_transform
+
 
 
 def path(name):
@@ -55,28 +55,6 @@ def read_pose(value, frame):
     return pose(frame, xyz.tolist(), quat.tolist())
 
 
-def pose_at(value, *, xy=None, z=None):
-    x, y, previous_z = value["position_m"]
-    return pose(
-        value["frame_id"],
-        [*(xy if xy is not None else (x, y)), previous_z if z is None else z],
-        value["quaternion_xyzw"],
-    )
-
-
-def near(left, right, distance, angle):
-    offset = np.linalg.norm(np.asarray(left["position_m"]) - right["position_m"])
-    relative = Rotation.from_quat(left["quaternion_xyzw"]).inv() * Rotation.from_quat(
-        right["quaternion_xyzw"]
-    )
-    return offset <= distance and math.degrees(relative.magnitude()) <= angle
-
-
-def downward(value, tolerance):
-    z_axis = Rotation.from_quat(value["quaternion_xyzw"]).apply([0, 0, 1])
-    return -z_axis[2] >= math.cos(math.radians(tolerance))
-
-
 def bounded(number, lower, upper, field):
     if (
         isinstance(number, bool)
@@ -90,30 +68,17 @@ def bounded(number, lower, upper, field):
 class Workcell:
     def __init__(self, config):
         self.config = load_yaml(path(config["workcell_path"]))
+        digest = hashlib.sha256(path(config["workcell_path"]).read_bytes())
+        for name in ("ready_pose_path", "place_locations_path"):
+            digest.update(path(self.config[name]).read_bytes())
+        # Pin the calibration set for the lifetime of this deployment.
+        files = [self.config["calibration_path"]] if "calibration_path" in self.config else []
+        files.extend(self.config.get("calibrations", {}).values())
+        self.calibration_files = {name: path(name).read_bytes() for name in sorted(set(files))}
+        for data in self.calibration_files.values():
+            digest.update(hashlib.sha256(data).digest())
+        self.revision = digest.hexdigest()
         self.frame = self.config["frame_id"]
-        self._load_calibration(self.config["calibration_path"])
-        ready = json.loads(path(self.config["ready_pose_path"]).read_text())
-        if "pose" in ready:
-            self.ready = read_pose(ready["pose"], self.frame)
-            self.ready_joints = finite_vector(
-                ready["joints_rad"], len(ready["joints_rad"]), "taught joints"
-            ).tolist()
-        else:
-            if ready["user"] != 0 or ready["tool"] != 0:
-                raise ValueError("The taught pose must use User0/Tool0")
-            xyz_euler = finite_vector(ready["pose_mm_deg"], 6, "taught pose")
-            self.ready = pose(
-                self.frame,
-                (xyz_euler[:3] / 1000).tolist(),
-                Rotation.from_euler("xyz", xyz_euler[3:], degrees=True)
-                .as_quat()
-                .tolist(),
-            )
-            self.ready_joints = np.radians(
-                finite_vector(ready["joints_deg"], 6, "taught joints")
-            ).tolist()
-        if not self.ready_joints:
-            raise ValueError("The taught pose needs arm joint positions")
         self.destinations = json.loads(
             path(self.config["place_locations_path"]).read_text()
         )
@@ -122,7 +87,6 @@ class Workcell:
         self.upper = finite_vector(workspace["max"], 3, "workspace max")
         if np.any(self.lower >= self.upper):
             raise ValueError("Invalid workspace bounds")
-        self.validate_pose(self.ready)
         self.max_speed = bounded(
             self.config["maximum_speed_scale"], 0.01, 1, "maximum_speed_scale"
         )
@@ -136,62 +100,9 @@ class Workcell:
             self.config["orientation_tolerance_deg"], 0.1, 8, "orientation tolerance"
         )
 
-    def _load_calibration(self, filename):
-        calibration_bytes = path(filename).read_bytes()
-        self.calibration = json.loads(calibration_bytes)
-        self.calibration_id = hashlib.sha256(calibration_bytes).hexdigest()
-        cal = self.calibration
-        frame_matches = (
-            cal["frame_id"] == self.frame
-            if "frame_id" in cal
-            else cal.get("frames") == {"user": 0, "tool": 0} and self.frame == "base"
-        )
-        if cal.get("accepted") is not True or not frame_matches:
-            raise ValueError("Expected an accepted calibration in the configured frame")
-        self.depth_calibrated = cal.get("format") == "rgbd-extrinsics-v1"
-        if self.depth_calibrated:
-            if cal.get("camera_mount") not in ("fixed", "wrist") or cal["units"] != {
-                "robot": "m",
-                "pixel": "px",
-            }:
-                raise ValueError(
-                    "RGB-D requires fixed or wrist camera extrinsics in meters"
-                )
-            camera_matrix(cal["intrinsics"])
-            rigid_transform(
-                cal["T_base_camera"]
-                if cal["camera_mount"] == "fixed"
-                else cal["T_tool_camera"]
-            )
-            self.grasp_z = None
-            self.maximum_error = bounded(
-                cal["maximum_error_m"], 0, 0.05, "maximum_error_m"
-            )
-            self.reference_yaw = bounded(
-                self.config.get("reference_yaw_deg", 0), -360, 360, "reference yaw"
-            )
-        else:
-            if cal["units"]["robot"] != "mm" or cal["units"]["pixel"] != "px":
-                raise ValueError("This calibration reader expects mm and px")
-            self.grasp_z = bounded(cal["z_mm"], -2000, 2000, "z_mm") / 1000
-            self.maximum_error = (
-                bounded(cal["max_error_mm"], 0, 1000, "max_error_mm") / 1000
-            )
-            self.reference_yaw = float(
-                finite_vector(
-                    cal["orientation_rxryrz_deg"], 3, "calibration orientation"
-                )[2]
-            )
-
-    def calibrated(self, profile):
-        result = copy(self)
-        key = profile.get("calibration", "default")
-        filename = self.config.get("calibrations", {}).get(key)
-        if filename:
-            result._load_calibration(filename)
-        elif key != "default":
-            raise ValueError(f"INVALID_CONFIG: unknown calibration {key}")
-        return result
+    def require_name(self, name):
+        if name not in self.config["named_poses"]:
+            raise ValueError(f"Unknown named pose: {name}")
 
     def validate_pose(self, value):
         value = read_pose(value, self.frame)
@@ -200,42 +111,31 @@ class Workcell:
             raise ValueError(f"Pose outside the configured workspace: {xyz.tolist()} m")
         return value
 
-    def named_pose(self, name):
-        if name not in self.config["named_poses"]:
-            raise ValueError(f"Unknown named pose: {name}")
-        if isinstance(self.config["named_poses"], dict):
-            value = self.config["named_poses"][name]
-            if value != "ready":
-                return self.validate_pose(value["pose"])
-        return self.ready
 
-    def named_joints(self, name):
-        self.named_pose(name)
-        if isinstance(self.config["named_poses"], dict):
-            value = self.config["named_poses"][name]
-            if value != "ready":
-                return value.get("joints_rad")
-        return self.ready_joints
+EXECUTION_FIELDS = {"auto_enable_arm", "arm_enable_timeout_s", "auto_place", "default_place_destination"}
 
-    def release_pose(self, name, current):
-        if name not in self.destinations:
-            raise ValueError(
-                f"Unknown drop-off {name!r}. Configured names: {', '.join(self.destinations)}"
-            )
-        target = self.destinations[name]
-        if "pose" in target:
-            return self.validate_pose(target["pose"])
-        if self.grasp_z is None:
-            raise ValueError(
-                "INVALID_CONFIG: depth grasp destinations need an explicit base-frame pose"
-            )
-        xy = finite_vector(target["xy_mm"], 2, "location xy") / 1000
-        offset = (
-            bounded(target["release_height_mm"], 0, 450, "release_height_mm") / 1000
-        )
-        return self.validate_pose(
-            pose_at(current, xy=xy.tolist(), z=self.grasp_z + offset)
-        )
+
+def execution_policy(raw, workcell):
+    policy = raw.get("execution", {})
+    if not isinstance(policy, dict) or set(policy) - EXECUTION_FIELDS:
+        raise ValueError("INVALID_CONFIG: invalid execution policy fields")
+    if (EXECUTION_FIELDS | {"auto_home"}) & raw.keys():
+        raise ValueError("INVALID_CONFIG: place execution settings under profile.execution")
+    enable = policy.get("auto_enable_arm", False)
+    place = policy.get("auto_place", False)
+    if type(enable) is not bool or type(place) is not bool:
+        raise ValueError("INVALID_CONFIG: auto_enable_arm and auto_place must be boolean")
+    timeout = bounded(policy.get("arm_enable_timeout_s", 10.0), 0.1, 60, "arm_enable_timeout_s")
+    target = policy.get("default_place_destination", "")
+    if not isinstance(target, str):
+        raise ValueError("INVALID_CONFIG: default_place_destination must be a string")
+    if place:
+        target = workcell.config.get("destination_aliases", {}).get(target.strip(), target.strip())
+        if not target or target not in workcell.destinations:
+            raise ValueError("INVALID_CONFIG: auto_place requires a configured default_place_destination")
+        workcell.require_name("home")
+    return dict(auto_place=place, default_place_destination=target if place else "",
+                auto_enable_arm=enable, arm_enable_timeout_s=timeout)
 
 
 class Profiles:
@@ -243,6 +143,10 @@ class Profiles:
         self.profiles = load_yaml(path(config["profiles_path"]))["profiles"]
         self.default = config["default_profile_id"]
         self.workcell = workcell
+        if (EXECUTION_FIELDS | {"auto_home", "execution"}) & config.keys():
+            raise ValueError("INVALID_CONFIG: move execution settings from pick.config to profiles.<id>.execution")
+        self.execution = {name: execution_policy(profile, workcell)
+                          for name, profile in self.profiles.items()}
         self.get("")
 
     def get(self, profile_id):
@@ -259,16 +163,12 @@ class Profiles:
                 f"Deployment default: {self.default!r}; omit profile_id or use an empty string."
             )
         profile = normalize_profile(self.profiles[key])
-        workcell = self.workcell.calibrated(profile)
+        profile["execution"] = self.execution[key]
         if profile["jaw_alignment_confirmed"] is not True:
             raise ValueError(
                 "Grasp requires a supported strategy and verified tool closing axis"
             )
         depth = profile["localization"] == "rgbd"
-        if depth != workcell.depth_calibrated:
-            raise ValueError(
-                "CALIBRATION_MISMATCH: profile and calibration geometry differ"
-            )
         for name, lower, upper in (
             ("approach_height_m", 0.02, 0.45),
             ("speed_scale", 0.01, self.workcell.max_speed),
@@ -297,21 +197,9 @@ class Profiles:
             near_z, far_z = finite_vector(profile["depth_range_m"], 2, "depth range")
             if not 0 < near_z < far_z <= 20:
                 raise ValueError("Invalid depth range in meters")
-        if workcell.maximum_error > profile["maximum_calibration_error_m"]:
-            raise ValueError("Calibration error exceeds the grasp profile limit")
-        name = profile["observation_pose"]
-        if (
-            name
-            and workcell.named_pose(name)["position_m"][2]
-            < self.hover_z(profile) - 1e-9
-        ):
-            raise ValueError("Observation pose is lower than the approach height")
+        if profile["observation_pose"] and hasattr(self.workcell, "require_name"):
+            self.workcell.require_name(profile["observation_pose"])
         return key, profile
-
-    def hover_z(self, profile):
-        if profile["localization"] == "rgbd":
-            return profile["clearance_height_m"]
-        return self.workcell.calibrated(profile).grasp_z + profile["approach_height_m"]
 
 
 def normalize_profile(raw):
@@ -319,6 +207,13 @@ def normalize_profile(raw):
     from .contracts import unit_vector
 
     p = deepcopy(raw)
+    for field, old in (("tool_axis_offset_deg", "jaw_axis_offset_deg"),
+                       ("tool_alignment_confirmed", "jaw_alignment_confirmed"),
+                       ("tool_timeout_s", "gripper_timeout_s")):
+        if field in p and old in p and (type(p[field]) is not type(p[old]) or p[field] != p[old]):
+            raise ValueError(f"INVALID_CONFIG: conflicting {field} and {old}")
+        if field in p:
+            p[old] = p[field]
     strategy = p.get("strategy", "planar_top")
     if strategy not in (
         "planar_top",
@@ -396,6 +291,9 @@ def normalize_profile(raw):
             if tool[stage] not in tool["postures"]:
                 raise ValueError("INVALID_CONFIG: unknown hand posture")
         tool.setdefault("close_sequence", [tool["close"]])
+        if (not isinstance(tool["close_sequence"], list) or not tool["close_sequence"]
+                or tool["close_sequence"][-1] != tool["close"]):
+            raise ValueError("INVALID_CONFIG: staged closure must end with close posture")
         if not 1 <= len(tool["close_sequence"]) <= 8 or any(
             name not in tool["postures"] for name in tool["close_sequence"]
         ):
@@ -407,6 +305,8 @@ def normalize_profile(raw):
         bounded(tool["tolerance"], 0.001, 0.2, "hand tolerance")
         rule = tool["holding"]
         if rule["mode"] == "contact":
+            if type(rule["minimum_contacts"]) is not int:
+                raise ValueError("INVALID_CONFIG: minimum_contacts must be an integer")
             bounded(rule["minimum_contacts"], 2, 20, "minimum contacts")
             bounded(rule["minimum_force_n"], 0.001, 100, "minimum force")
         elif rule["mode"] == "joint_bands":
@@ -415,12 +315,13 @@ def normalize_profile(raw):
             for name, band in rule["joint_bands"].items():
                 if (
                     name not in tool["postures"][tool["close"]]
+                    or not isinstance(band, list) or len(band) != 2
                     or not 0 <= band[0] < band[1] <= 1
                 ):
                     raise ValueError("INVALID_CONFIG: invalid hand obstruction band")
                 if any(
                     band[0] <= tool["postures"][tool[stage]].get(name, -1) <= band[1]
-                    for stage in ("preshape", "close")
+                    for stage in ("preshape", "close", "release")
                 ):
                     raise ValueError(
                         "INVALID_CONFIG: obstruction band must exclude empty open/closed endpoints"
