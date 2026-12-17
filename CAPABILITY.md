@@ -13,6 +13,8 @@
 
 不能在单次调用中覆盖此开关。开启时，用户明确要求只持物、放到其他地点或不回位，必须先说明冲突并停下，不能先抓。关闭时可在同一个 sequence 中执行 pick、指定地点的 place、按需 home，由 Executor 等待每一步成功。不要在步骤间插入轮询或重复请求。
 
+用户单独张开夹爪后，新请求的 `pick` 或 `home` 会在预检查时依据实时空载反馈同步旧持物记录。不要仅凭上一任务的持物结果拒绝新请求，也不要主动松爪、删除记录或将空载报告为放置成功。未知、打滑或需要人工恢复时停止。手动和自动 `place` 均要求有持物记录且实测仍在持物。
+
 - `pick(object_description, request_id, profile_id="")`: use the deployed pick sequence. A plain pick request never overrides the deployment policy.
 - `place(destination, pose_json, request_id, profile_id="")`: confirmed hold required. Supply exactly one configured destination or explicit SI pose. Release, verify, optionally retreat. No implicit return.
 - `home(request_id, pose_name)`: empty stationary tool only. No implicit release.

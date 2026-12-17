@@ -312,6 +312,34 @@ class PickTasks:
     def _require_tool(self):
         return self.tool.require(self.active_profile)
 
+    def _sync_empty_tool(self, op, state):
+        """Reconcile a stationary, empty tool at pick/home precheck, never during transport."""
+        held = self.carrying
+        if not held:
+            return
+        stamp = state["sampled_at_unix_s"]
+        if held.get("tool_id", self.tool_id) != self.tool_id:
+            raise ValueError("TOOL_CHANGED: cannot clear another tool's held object")
+        if stamp <= held.get("evidence", {}).get("sampled_at_unix_s", 0):
+            raise ValueError("STALE_FEEDBACK: empty reading predates the confirmed grip")
+        if self.tool.kind == "gripper":
+            # NOT_HOLDING is independent of how far the jaws were opened.
+            empty = state["grasp_state"] == 1
+        else:
+            _, profile = self.profiles.get(held["profile_id"])
+            empty = self.tool.settled(state, "RELEASE", held["action"], profile)
+        if not empty:
+            raise ValueError("RECOVERY_REQUIRED: previous held object has not been released")
+
+        with self.lock:
+            self._check_cancel(op)
+            self.reconciliations.append(dict(
+                operation_id=op["operation_id"], source="empty_tool_feedback",
+                confirmed_empty_at=stamp, previous_handle=held,
+            ))
+            self.carrying = None
+            self._save()
+
     def _verify_hold(self):
         deadline = time.monotonic() + 5.0
         while True:
@@ -549,8 +577,7 @@ class PickTasks:
         gripper = self._require_tool()
         if self.tool.holding(gripper, profile) or gripper["moving"]:
             raise ValueError("DEVICE_NOT_READY: gripper occupied or still moving")
-        if self.carrying:
-            raise ValueError("RECOVERY_REQUIRED: previous held object has not been released")
+        self._sync_empty_tool(op, gripper)
         self._prepare_arm_for_pick(op)
         for attempt in range(1, profile["recovery"]["max_attempts"] + 1):
             self._update(op, attempt=attempt)
@@ -784,7 +811,8 @@ class PickTasks:
             raise ValueError(
                 "DEVICE_NOT_READY: end effector is moving; home requires stationary feedback"
             )
-        if holding or self.carrying:
+        if holding:
             raise ValueError("HOME_WITH_OBJECT_DISABLED: place the held object before returning home")
+        self._sync_empty_tool(op, jaw)
         final = self._go_named(op, "HOME", current, pose_name or "home", profile)
         return {"final_pose": final, "holding": holding}
