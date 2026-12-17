@@ -266,8 +266,16 @@ class PickTasks:
         if (self.active_profile["minimum_motion_check"] == "sampled_collision"
                 and state.get("check_level") != "sampled_collision"):
             raise ValueError("MISSING_CAPABILITY: profile requires collision-checked paths")
-        if state["faults"] or not state["stationary"]:
-            raise ValueError("DEVICE_NOT_READY: arm must be stationary and fault-free")
+        deadline = time.monotonic() + 2.0
+        while state["faults"] or not state["stationary"]:
+            if time.monotonic() >= deadline:
+                raise ValueError(
+                    "DEVICE_NOT_READY: arm must be stationary and fault-free "
+                    f"(stationary={state['stationary']}, faults={state['faults']})"
+                )
+            self._check_cancel(op)
+            time.sleep(0.1)
+            state = self._inspect_arm()
         if state["enabled"]:
             if not state["ready"]:
                 raise ValueError("DEVICE_NOT_READY: enabled arm is not ready")
@@ -305,7 +313,19 @@ class PickTasks:
         return self.tool.require(self.active_profile)
 
     def _verify_hold(self):
-        state = self._tool_state()
+        deadline = time.monotonic() + 5.0
+        while True:
+            try:
+                state = self._tool_state()
+            except ValueError as error:
+                if (
+                    not str(error).startswith("STALE_FEEDBACK:")
+                    or time.monotonic() >= deadline
+                ):
+                    raise
+                time.sleep(0.1)
+                continue
+            break
         if not self.tool.holding(state, self.active_profile):
             raise OutcomeUnknown(
                 "HOLD_NOT_CONFIRMED: end effector no longer confirms a stable hold"
@@ -396,8 +416,6 @@ class PickTasks:
                         self._update(op, motion_diagnostics=result["diagnostics"])
                     code = result.get("error_code") or result["state"]
                     raise RuntimeError(f"{code}: {result['message']}")
-                if holding:
-                    self._verify_hold()
                 time.sleep(0.12)
             raise RuntimeError("Motion completion timed out")
         except Canceled:
